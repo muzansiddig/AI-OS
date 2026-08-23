@@ -3,7 +3,9 @@ from app.artifacts.manager import artifacts
 from app.memory.session import memory
 from app.schemas.request import ChatRequest
 from app.schemas.response import ChatResponse
+from app.schemas.self_improvement import SelfImprovementReport, SelfImprovementRequest
 from app.services.client import client
+from app.services.self_improvement import self_improvement_engine
 from app.services.registry import service_registry
 from app.supervisor.supervisor import supervisor
 from app.workspace import WORKSPACE
@@ -58,6 +60,12 @@ async def chat(request: ChatRequest):
         request_context=request.context,
     )
     return result
+
+
+@app.post("/self-improvement", response_model=SelfImprovementReport)
+async def self_improvement(request: SelfImprovementRequest):
+    """Run a bounded, test-driven AI-OS source improvement task."""
+    return await self_improvement_engine.execute(request)
 
 
 @app.get("/memory")

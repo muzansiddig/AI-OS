@@ -8,7 +8,7 @@ env_path = Path(__file__).resolve().parents[3] / ".env"
 if env_path.exists():
     load_dotenv(dotenv_path=env_path)
 
-from openhands.sdk import Agent, Conversation, LLM
+from openhands.sdk import Agent, Conversation, LLM, Tool
 
 
 class OpenHandsAdapter:
@@ -25,6 +25,14 @@ class OpenHandsAdapter:
             api_key="ollama",
         )
 
+    @staticmethod
+    def _max_iterations() -> int:
+        try:
+            value = int(os.getenv("OPENHANDS_MAX_ITERATIONS", "50"))
+        except ValueError:
+            value = 50
+        return max(1, min(value, 100))
+
     def chat(
         self,
         prompt: str,
@@ -37,10 +45,18 @@ class OpenHandsAdapter:
             target_workspace = workspace or "workspace/project"
             Path(target_workspace).mkdir(parents=True, exist_ok=True)
 
-            agent = Agent(llm=self.llm)
+            # OpenHands SDK does not include coding tools unless explicitly
+            # requested. Assisted self-improvement gets only the workspace file
+            # editor; the engine owns command/test execution with a scrubbed env.
+            assisted = (context or {}).get("mode") == "ASSISTED"
+            tools = [Tool(name="FileEditorTool")]
+            if not assisted:
+                tools.append(Tool(name="TerminalTool"))
+            agent = Agent(llm=self.llm, tools=tools)
             conversation = Conversation(
                 agent=agent,
                 workspace=target_workspace,
+                max_iteration_per_run=self._max_iterations(),
             )
 
             conversation.send_message(prompt)
