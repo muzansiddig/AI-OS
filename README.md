@@ -1,300 +1,269 @@
 # AI-OS
 
-### Local-First AI Agent Operating System
+AI-OS is a local-first AI agent orchestration platform designed to unify multiple specialized agents behind a single gateway.
 
-AI-OS is a modular, local-first AI agent orchestration platform designed to provide a unified interface for multiple specialized AI agents.
+Instead of forcing users to choose a single agent for every task, AI-OS routes incoming requests to the most suitable service based on intent, context, and capability. It is built for local execution, modular deployment, and extensibility across autonomous workflows, browser automation, terminal execution, and software engineering tasks.
 
-Instead of depending on a single AI agent, AI-OS acts as an orchestration layer that receives a user request, determines the required capability, plans the execution path, and dispatches the task to the appropriate agent service.
+<p align="center">
+  <img src="https://img.shields.io/badge/AI-OS-Local%20Agent%20Platform-blue" alt="AI-OS" />
+  <img src="https://img.shields.io/badge/Runtime-Python%203.10%2B-green" alt="Python" />
+  <img src="https://img.shields.io/badge/Framework-FastAPI-orange" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/LLM-Ollama-purple" alt="Ollama" />
+</p>
 
-The system is designed around **local AI inference**, **service isolation**, **centralized configuration**, and **extensible agent routing**.
+---
+
+## Overview
+
+AI-OS acts as a control plane for a set of autonomous or semi-autonomous agent services. A user submits a request to the gateway, and the system:
+
+- classifies the intent,
+- selects the right agent or service,
+- dispatches the task to the relevant runtime,
+- collects the result,
+- returns a normalized response.
+
+This architecture enables a single interface for heterogeneous operations such as:
+
+- terminal execution,
+- code generation,
+- browser-based investigation,
+- multi-agent coordination,
+- autonomous research and planning tasks.
+
+---
+
+## Why AI-OS?
+
+Modern agent systems often become fragmented: every tool has its own interface, model setup, and workflow. AI-OS addresses that by introducing a centralized orchestration layer that makes the multi-agent environment feel like one coherent operating system.
+
+Key design principles include:
+
+- Local-first AI execution
+- Service isolation and modularity
+- Centralized configuration
+- Capable routing based on task type
+- Extensible agent registry
+- Standardized gateway interfaces
 
 ---
 
 ## Architecture
 
 ```text
-                         ┌─────────────────────┐
-                         │       User          │
-                         └──────────┬──────────┘
-                                    │
+                           ┌────────────────────┐
+                           │       User         │
+                           └─────────┬──────────┘
+                                     │
+                                     ▼
+                           ┌────────────────────┐
+                           │   AI-OS Gateway    │
+                           │   FastAPI :8000    │
+                           └─────────┬──────────┘
+                                     │
+              ┌──────────────────────┼────────────────────────┐
+              │                      │                        │
+              ▼                      ▼                        ▼
+      ┌──────────────┐      ┌──────────────┐      ┌──────────────┐
+      │  Classifier  │      │   Planner    │      │   Registry   │
+      └──────┬───────┘      └──────┬───────┘      └──────┬───────┘
+             │                      │                        │
+             └──────────────────────┼────────────────────────┘
                                     ▼
-                         ┌─────────────────────┐
-                         │   AI-OS Gateway      │
-                         │      :8000           │
-                         └──────────┬──────────┘
-                                    │
-                   ┌────────────────┼────────────────┐
-                   │                │                │
-                   ▼                ▼                ▼
-             Classifier          Planner         Registry
-                   │                │                │
-                   └────────────────┼────────────────┘
-                                    │
+                              ┌──────────────┐
+                              │  Dispatcher  │
+                              └──────┬───────┘
+                                     │
+          ┌──────────────────────────┼──────────────────────────────┐
+          │                          │                              │
+          ▼                          ▼                              ▼
+  ┌──────────────┐          ┌──────────────┐             ┌──────────────┐
+  │ Open         │          │ Browser Use  │             │ OpenHands    │
+  │ Interpreter  │          │ :8102        │             │ :8103        │
+  └──────┬───────┘          └──────┬───────┘             └──────┬───────┘
+         │                          │                              │
+         └──────────────────────────┼──────────────────────────────┘
                                     ▼
-                              Dispatcher
-                                    │
-          ┌─────────────────┬───────┼────────┬─────────────────┐
-          │                 │       │        │                 │
-          ▼                 ▼       ▼        ▼                 ▼
-      Open          Browser      OpenHands  CrewAI           AutoGPT
-   Interpreter       Use
-      :8101          :8102        :8103      :8104             :8105
-          │             │            │          │                 │
-          └─────────────┴────────────┴──────────┴─────────────────┘
-                                    │
-                                    ▼
-                              Local AI Layer
-                                  Ollama
-                                :11434
-                                    │
-                                    ▼
-                              Local LLM Model
+                          ┌────────────────────┐
+                          │   Local LLM Layer  │
+                          │      Ollama        │
+                          │    :11434          │
+                          └────────────────────┘
 ```
 
 ---
 
-# Core Idea
+## Core Workflow
 
-AI-OS provides a single gateway for interacting with multiple AI agents.
-
-A user does not need to know which agent should handle a task.
-
-For example:
-
-```text
-"Open a terminal and run this command"
-              ↓
-       Intent Classifier
-              ↓
-       terminal_command
-              ↓
-      Open Interpreter
-              ↓
-             Ollama
-```
-
-A software-development request can follow another route:
-
-```text
-"Build a React application"
-              ↓
-       Intent Classifier
-              ↓
-       code_generation
-              ↓
-          OpenHands
-              ↓
-             Ollama
-```
-
-A web task can be routed to Browser Use:
-
-```text
-"Browse GitHub and inspect this repository"
-              ↓
-       Intent Classifier
-              ↓
-        web_browsing
-              ↓
-         Browser Use
-              ↓
-             Ollama
-```
-
-The goal is to make the individual agents implementation details rather than something the user has to manage manually.
-
----
-
-# Current Services
-
-| Service          |  Port | Primary Responsibility                        |
-| ---------------- | ----: | --------------------------------------------- |
-| Gateway          |  8000 | Routing, orchestration and service management |
-| Open Interpreter |  8101 | Terminal and computer execution               |
-| Browser Use      |  8102 | Browser automation and web interaction        |
-| OpenHands        |  8103 | Software engineering and codebase tasks       |
-| CrewAI           |  8104 | Multi-agent workflows                         |
-| AutoGPT          |  8105 | Autonomous planning and research tasks        |
-| Ollama           | 11434 | Local LLM inference                           |
-
----
-
-# Gateway
-
-The Gateway is the central control plane of AI-OS.
-
-It is responsible for:
-
-* Receiving user requests
-* Intent classification
-* Task planning
-* Service discovery
-* Service selection
-* HTTP dispatching
-* Aggregating service results
-* Health monitoring
-* Returning normalized responses
-
-The primary request flow is:
+A request flows through the system in the following pattern:
 
 ```text
 User Request
-     ↓
+   ↓
 Gateway
-     ↓
-Classifier
-     ↓
-Planner
-     ↓
-Service Registry
-     ↓
+   ↓
+Intent Classification
+   ↓
+Task Planning
+   ↓
+Service Discovery / Registry
+   ↓
 Dispatcher
-     ↓
-HTTP Client
-     ↓
-Agent Service
-     ↓
-Ollama
+   ↓
+Target Agent Service
+   ↓
+Local Model Runtime (Ollama)
+   ↓
+Result Return
+```
+
+This pattern allows AI-OS to act like a centralized orchestration layer without hiding the specialization of each agent.
+
+---
+
+## Included Services
+
+The repository is structured around a central gateway plus multiple specialized service adapters.
+
+| Service | Port | Role |
+| --- | ---: | --- |
+| Gateway | 8000 | Central request handling, routing, orchestration |
+| Open Interpreter | 8101 | Terminal and execution-oriented tasks |
+| Browser Use | 8102 | Web browsing and browser automation |
+| OpenHands | 8103 | Codebase and software engineering workflows |
+| CrewAI | 8104 | Multi-agent collaboration |
+| AutoGPT | 8105 | Autonomous planning and research flows |
+| Ollama | 11434 | Local LLM inference backend |
+
+---
+
+## Intent Routing
+
+AI-OS classifies requests into general operational categories and routes them to the most relevant service. Examples include:
+
+- `terminal_command` → Open Interpreter
+- `code_generation` → OpenHands
+- `web_browsing` → Browser Use
+- `multi_agent_workflow` → CrewAI
+- `autonomous_task` → AutoGPT
+- `general_task` → fallback/default handling
+
+This intent-based routing reduces the need for users to manually decide which runtime should process a request.
+
+---
+
+## Project Structure
+
+```text
+AI-OS/
+├── gateway/                  # Central orchestration layer
+│   ├── app/                  # FastAPI app, routers, services, supervisor
+│   ├── adapters/             # Agent adapters
+│   ├── tests/                # Gateway tests
+│   └── README.md
+├── services/                 # Specialized agent implementations
+│   ├── open-interpreter/
+│   ├── browser-use/
+│   ├── openhands/
+│   ├── crewai/
+│   ├── autogpt/
+│   └── ...
+├── frontend/                 # Frontend interfaces or UI layer
+├── docker/                   # Container assets
+├── scripts/                  # Utility scripts and validations
+├── workspace/                # Local runtime workspaces
+├── memory/                   # Persistent memory-related data
+├── models/                   # Model assets or metadata
+├── docker-compose.yml
+├── .env.example
+├── README.md
+├── todo.md
+└── ...
 ```
 
 ---
 
-# Service Registry
+## Configuration
 
-The Service Registry is the single source of truth for registered AI services.
-
-It stores information such as:
-
-* Service name
-* Service URL
-* Port
-* Enabled state
-* Workspace
-* Service capability
-
-Example:
-
-```python
-{
-    "open_interpreter": {
-        "url": "http://127.0.0.1:8101",
-        "enabled": True
-    }
-}
-```
-
-This prevents different parts of the Gateway from maintaining conflicting service definitions.
-
----
-
-# Intent Classification
-
-The Gateway currently supports the following primary intent categories:
-
-```text
-terminal_command
-code_generation
-web_browsing
-multi_agent_workflow
-autonomous_task
-general_task
-```
-
-Example:
-
-```text
-open terminal and run command
-→ terminal_command
-→ open_interpreter
-```
-
-```text
-browse github repository website
-→ web_browsing
-→ browser_use
-```
-
-```text
-build react application code
-→ code_generation
-→ openhands
-```
-
-```text
-run multi agent crewai workflow
-→ multi_agent_workflow
-→ crewai
-```
-
-```text
-execute autonomous research goal
-→ autonomous_task
-→ autogpt
-```
-
-The classifier uses explicit matching rules and word-boundary matching to reduce accidental substring matches.
-
----
-
-# Centralized AI Configuration
-
-AI-OS uses a centralized configuration strategy.
-
-The default configuration is defined through environment variables.
-
-Example:
-
-```env
-OLLAMA_BASE_URL=http://127.0.0.1:11434
-OLLAMA_MODEL=qwen3:8b
-```
-
-Services can override the default model when required:
-
-```env
-OPENHANDS_MODEL=${OLLAMA_MODEL}
-OPENINTERPRETER_MODEL=${OLLAMA_MODEL}
-BROWSER_USE_MODEL=${OLLAMA_MODEL}
-CREWAI_MODEL=${OLLAMA_MODEL}
-AUTOGPT_MODEL=${OLLAMA_MODEL}
-```
-
-The intended configuration hierarchy is:
-
-```text
-Central Default
-      ↓
-Service Override
-      ↓
-Runtime Configuration
-```
-
-This allows the system to start with one model while remaining flexible enough to use specialized models later.
-
----
-
-# Ollama
-
-AI-OS is designed around local inference using Ollama.
-
-The default local Ollama API is:
-
-```text
-http://127.0.0.1:11434
-```
+AI-OS centralizes runtime configuration around environment variables so the same model and service topology can be reused across deployments.
 
 Example configuration:
 
 ```env
 OLLAMA_BASE_URL=http://127.0.0.1:11434
 OLLAMA_MODEL=qwen3:8b
+
+GATEWAY_PORT=8000
+OPENINTERPRETER_PORT=8101
+BROWSER_USE_PORT=8102
+OPENHANDS_PORT=8103
+CREWAI_PORT=8104
+AUTOGPT_PORT=8105
 ```
 
-Ollama exposes a local API for programmatic model interaction, including chat and generation endpoints.
+The system supports service-specific overrides for model selection while still defaulting to a shared base configuration.
 
-Official documentation:
+---
 
-https://docs.ollama.com/
+## Local AI Stack
+
+AI-OS is designed to work with local model inference using Ollama. This keeps the architecture privacy-friendly and allows orchestration to run without depending on external cloud inference for every task.
+
+The repository expects a local Ollama endpoint such as:
+
+```text
+http://127.0.0.1:11434
+```
+
+---
+
+## Use Cases
+
+AI-OS is designed for scenarios where a single interface must coordinate several specialized AI capabilities:
+
+- developer assistance and code generation,
+- browser-assisted research and task execution,
+- CLI-focused automation and scripting,
+- autonomous workflow orchestration,
+- local-first AI agent experimentation.
+
+---
+
+## Roadmap and Future Direction
+
+The project is positioned as a modular AI operating environment with room for expansion in areas such as:
+
+- richer supervisor and planner logic,
+- stronger memory persistence across sessions,
+- improved service health monitoring,
+- more advanced agent specialization,
+- better UI and workflow visualization.
+
+---
+
+## License
+
+This project is intended for research, experimentation, and local AI orchestration workflows.
+
+Please review the repository licensing files before production deployment or redistribution.
+
+---
+
+## Contributing
+
+Contributions are welcome. The project is especially suitable for contributors interested in:
+
+- multi-agent orchestration,
+- local AI infrastructure,
+- service routing,
+- FastAPI-based control planes,
+- autonomous assistant architecture.
+
+---
+
+## Notes
+
+AI-OS is best understood as an orchestration platform rather than a single-agent application. Its value comes from coordinating multiple specialized agents behind one consistent user-facing interface.
 
 ---
 
