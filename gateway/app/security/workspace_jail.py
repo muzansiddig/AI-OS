@@ -70,6 +70,8 @@ class WorkspaceJail:
         raw = str(candidate).strip()
         if not raw or "\x00" in raw:
             raise WorkspaceViolation("Empty or null-byte path is not permitted.")
+        if raw.startswith(("\\\\", "//")) or (os.name != "nt" and re.match(r"^[A-Za-z]:[/\\]", raw)):
+            raise WorkspaceViolation(f"External drive or UNC path is not permitted: '{raw}'.")
 
         path_obj = Path(raw)
         if not path_obj.is_absolute():

@@ -108,6 +108,12 @@ class ServiceRuntimeGuard:
         raw = str(requested).strip()
         if "\x00" in raw:
             raise ServiceExecutionError("workspace_violation", "Invalid workspace path.", 403)
+        if raw.startswith(("\\\\", "//")) or (os.name != "nt" and re.match(r"^[A-Za-z]:[/\\]", raw)):
+            raise ServiceExecutionError(
+                "workspace_violation",
+                "Requested workspace escapes permitted AI-OS workspace boundaries.",
+                403,
+            )
 
         candidate = Path(raw)
         if not candidate.is_absolute():

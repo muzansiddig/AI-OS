@@ -70,10 +70,11 @@ def test_open_interpreter_eliminates_global_cwd_and_blocks_unrestricted_shell():
         adapter.chat("run powershell rm -rf *", workspace=str(sample_dir), approved=True)
     assert exc2.value.status_code == 403 and exc2.value.error_code == "sandbox_required"
 
-    # Workspace escape blocked
-    with pytest.raises(ServiceExecutionError) as exc3:
-        adapter.chat("list files", workspace="C:/Windows/System32")
-    assert exc3.value.status_code == 403 and exc3.value.error_code == "workspace_violation"
+    # Workspace escape blocked across Windows & POSIX paths
+    for bad_ws in ("C:/Windows/System32", "../../etc/passwd"):
+        with pytest.raises(ServiceExecutionError) as exc3:
+            adapter.chat("list files", workspace=bad_ws)
+        assert exc3.value.status_code == 403 and exc3.value.error_code == "workspace_violation"
 
     # Cleanup test dir
     (sample_dir / "data.csv").unlink(missing_ok=True)
