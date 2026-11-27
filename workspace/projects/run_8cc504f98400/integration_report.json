@@ -1,0 +1,19 @@
+{
+  "file_count": 9,
+  "js_syntax_valid": true,
+  "api_contract": {
+    "backend_route_count": 5,
+    "frontend_api_calls": [
+      "/api/v1/auth/login",
+      "/api/v1/tasks"
+    ],
+    "matched_calls": [
+      "/api/v1/auth/login",
+      "/api/v1/tasks"
+    ],
+    "unmatched_calls": [],
+    "contract_valid": true
+  },
+  "passed": true,
+  "defects": []
+}

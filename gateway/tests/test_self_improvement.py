@@ -116,7 +116,7 @@ class SelfImprovementEngineTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(
                 engine,
-                "_execute_command",
+                "_execute_git_command",
                 AsyncMock(return_value=CommandResult("git diff", 1, "safe diff")),
             ) as execute,
         ):
@@ -139,10 +139,15 @@ class SelfImprovementEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("API_KEY", environment)
         self.assertEqual(environment["AI_OS_ASSISTED"], "1")
 
-    def test_denies_shells_git_and_parent_traversal(self):
-        for command in (["git", "push"], ["powershell", "x"], ["python", "../outside.py"]):
+    def test_denies_shells_git_python_c_and_parent_traversal(self):
+        for command in (
+            ["git", "push"],
+            ["powershell", "x"],
+            ["python", "-c", "import os"],
+            ["python", "-m", "pytest", "../outside.py"],
+        ):
             with self.subTest(command=command), self.assertRaises(PolicyViolation):
-                SelfImprovementEngine._validate_commands([command])
+                SelfImprovementEngine._validate_commands([command], self.repository)
 
 
 if __name__ == "__main__":

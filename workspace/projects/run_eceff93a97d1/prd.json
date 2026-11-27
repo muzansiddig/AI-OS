@@ -1,0 +1,16 @@
+{
+  "product": "TaskFlow Local Task Manager",
+  "objective": "Define functional requirements & acceptance criteria for: Build a small task-management project from scratch with authentication, SQLite CRUD persistence, frontend UI, and automated tests.",
+  "functional_requirements": [
+    "User registration & salted PBKDF2-HMAC-SHA256 password authentication with Bearer session tokens",
+    "Owner-isolated Task CRUD (create, list, get, update status/title, delete)",
+    "SQLite persistence surviving restarts",
+    "Automated unit + integration tests verifying auth, CRUD, and cross-user isolation"
+  ],
+  "acceptance_criteria": [
+    "Unauthenticated requests rejected",
+    "User B cannot read, update, or delete User A's tasks",
+    "All pytest tests execute and pass with exit code 0",
+    "Static security scan reports 0 HIGH/CRITICAL findings"
+  ]
+}

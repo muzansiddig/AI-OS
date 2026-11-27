@@ -1,0 +1,825 @@
+"""Agency Manager — Dependency-aware Multi-Agent Orchestrator with Parallelism, Review/Revision Loops, and Failure Recovery."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+from app.agency.schemas import parse_and_validate_manager_plan
+from app.agency.specialists import (
+    SPECIALIST_PROFILES,
+    AgentExecutionContext,
+    AgentResult,
+    SpecialistRuntime,
+)
+from app.artifacts.manager import ArtifactManager, artifacts as default_artifacts
+from app.intelligence.decision_engine import DecisionEngine
+from app.intelligence.verifier import VerificationEngine
+from app.memory.semantic_memory import SemanticMemoryStore, semantic_memory as default_lex_memory
+from app.memory.session import OwnershipError
+from app.observability.event_bus import ExecutionEventBus, execution_event_bus
+from app.orchestration.model_scheduler import ModelScheduler, model_scheduler
+from app.orchestration.tool_executor import LocalToolExecutor
+from app.security.auth import Principal
+from app.security.workspace_jail import normalize_owner_id
+from app.storage.database import Database, db as default_db
+from app.workspace import WORKSPACE
+
+AgencyType = Literal["auto", "research", "software_engineering", "data_analysis"]
+
+
+@dataclass
+class AgencyTaskNode:
+    task_id: str
+    objective: str
+    agent_id: str
+    dependencies: list[str] = field(default_factory=list)
+    inputs: dict[str, Any] = field(default_factory=dict)
+    review_agent_id: str | None = None
+    review_inputs: dict[str, Any] = field(default_factory=dict)
+    max_revisions: int = 2
+    max_retries: int = 1
+    fallback_agent_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "objective": self.objective,
+            "agent_id": self.agent_id,
+            "dependencies": list(self.dependencies),
+            "review_agent_id": self.review_agent_id,
+            "max_revisions": self.max_revisions,
+            "fallback_agent_id": self.fallback_agent_id,
+        }
+
+
+FaultInjector = Callable[[str, int], str | None]
+
+
+class AgencyManager:
+    """Coordinates 14 specialist agents through DAG plans, parallel steps, review loops, cancellation, and recovery."""
+
+    def __init__(
+        self,
+        *,
+        database: Database | None = None,
+        workspace_root: Path | None = None,
+        artifact_mgr: ArtifactManager | None = None,
+        memory_store: SemanticMemoryStore | None = None,
+        scheduler: ModelScheduler | None = None,
+        use_live_ollama: bool = False,
+    ) -> None:
+        self._db = database or default_db
+        self._workspace_root = Path(workspace_root or WORKSPACE).resolve()
+        self._artifacts = artifact_mgr or default_artifacts
+        self._memory = memory_store or default_lex_memory
+        self._scheduler = scheduler or model_scheduler
+        self._decision_engine = DecisionEngine(database=self._db)
+        self._event_bus: ExecutionEventBus = execution_event_bus
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._cancel_lock = threading.Lock()
+        self.tool_executor = LocalToolExecutor(
+            workspace_root=self._workspace_root,
+            database=self._db,
+            artifact_mgr=self._artifacts,
+            memory_store=self._memory,
+        )
+        self.runtime = SpecialistRuntime(
+            self.tool_executor,
+            scheduler=self._scheduler,
+            use_live_ollama=use_live_ollama,
+        )
+
+    def recover_interrupted_runs(self) -> list[str]:
+        """Mark agency runs orphaned in RUNNING state after a Gateway crash/restart as INTERRUPTED (P0.4)."""
+        now = time.time()
+        recovered: list[str] = []
+        with self._db.connection() as conn:
+            rows = conn.execute("SELECT run_id, owner_id FROM agency_runs WHERE state = 'RUNNING'").fetchall()
+            for r in rows:
+                conn.execute(
+                    "UPDATE agency_runs SET state = 'INTERRUPTED', error = ?, updated_at = ? WHERE run_id = ? AND state = 'RUNNING'",
+                    ("Interrupted by Gateway restart before completion.", now, r["run_id"]),
+                )
+                recovered.append(str(r["run_id"]))
+        for rid in recovered:
+            self._db.record_audit("agency_run_recovered", "interrupted", resource=rid)
+        return recovered
+
+    def cancel_run(self, owner_id: str, run_id: str) -> dict[str, Any]:
+        """Request cooperative cancellation of an active agency run (P1.3)."""
+        run = self.get_run(owner_id, run_id)
+        if run is None:
+            raise KeyError(f"Agency run '{run_id}' not found.")
+        if run["state"] in {"COMPLETED", "FAILED", "PARTIAL_FAILURE", "CANCELLED", "INTERRUPTED"}:
+            return run
+        with self._cancel_lock:
+            evt = self._cancel_events.get(run_id)
+            if evt is not None:
+                evt.set()
+        now = time.time()
+        with self._db.connection() as conn:
+            conn.execute(
+                "UPDATE agency_runs SET state = 'CANCELLED', error = ?, updated_at = ? WHERE run_id = ?",
+                ("Cancelled by user.", now, run_id),
+            )
+        self._db.record_audit("agency_run_cancelled", "cancelled", owner_id=owner_id, resource=run_id)
+        return self.get_run(owner_id, run_id) or run
+
+    @staticmethod
+    def list_specialists() -> list[dict[str, Any]]:
+        return [p.to_dict() for p in SPECIALIST_PROFILES.values()]
+
+    @staticmethod
+    def detect_agency_type(objective: str, requested: AgencyType = "auto") -> Literal["research", "software_engineering", "data_analysis"]:
+        if requested != "auto":
+            return requested
+        low = objective.lower()
+        if any(k in low for k in ("dataset", "csv", "visualiz", "chart", "statistic", "anomal", "data analysis")):
+            return "data_analysis"
+        if any(k in low for k in ("build ", "application", "crud", "authentication", "backend", "frontend", "software", "api", "code")):
+            return "software_engineering"
+        return "research"
+
+    def build_agency_plan(
+        self,
+        *,
+        objective: str,
+        agency_type: Literal["research", "software_engineering", "data_analysis"],
+        options: dict[str, Any] | None = None,
+    ) -> list[AgencyTaskNode]:
+        opts = options or {}
+
+        if agency_type == "research":
+            return [
+                AgencyTaskNode(
+                    task_id="t_market",
+                    objective=f"Conduct competitor & market research for: {objective}",
+                    agent_id="research_agent",
+                    dependencies=[],
+                    inputs={
+                        "evidence_file": opts.get("evidence_file"),
+                        "simulate_incomplete_first_draft": bool(opts.get("simulate_incomplete_first_draft", True)),
+                    },
+                    review_agent_id="security_reviewer_agent",
+                    review_inputs={"review_mode": "research"},
+                    max_revisions=2,
+                    fallback_agent_id="technical_research_agent",
+                ),
+                AgencyTaskNode(
+                    task_id="t_tech",
+                    objective=f"Conduct parallel technical feasibility research for: {objective}",
+                    agent_id="technical_research_agent",
+                    dependencies=[],  # Runs in PARALLEL with t_market!
+                ),
+                AgencyTaskNode(
+                    task_id="t_business",
+                    objective="Compare pricing tiers and build unit-economics comparison",
+                    agent_id="business_analyst_agent",
+                    dependencies=["t_market"],
+                ),
+                AgencyTaskNode(
+                    task_id="t_report",
+                    objective="Consolidate verified research, technical, and pricing artifacts into final report",
+                    agent_id="technical_writer_agent",
+                    dependencies=["t_market", "t_tech", "t_business"],
+                ),
+            ]
+
+        if agency_type == "software_engineering":
+            return [
+                AgencyTaskNode(
+                    task_id="t_prd",
+                    objective=f"Define functional requirements & acceptance criteria for: {objective}",
+                    agent_id="product_manager_agent",
+                    dependencies=[],
+                ),
+                AgencyTaskNode(
+                    task_id="t_req",
+                    objective="Analyze PRD into testable requirements, data constraints, and edge-case matrix",
+                    agent_id="requirements_analyst_agent",
+                    dependencies=["t_prd"],
+                ),
+                AgencyTaskNode(
+                    task_id="t_arch",
+                    objective="Design system architecture, API prefix, SQLite schema, and auth model",
+                    agent_id="software_architect_agent",
+                    dependencies=["t_req"],
+                ),
+                AgencyTaskNode(
+                    task_id="t_backend",
+                    objective="Implement authenticated SQLite CRUD backend service & FastAPI API",
+                    agent_id="backend_developer_agent",
+                    dependencies=["t_arch"],
+                    inputs={"inject_defect_for_review_loop": bool(opts.get("inject_defect_for_review_loop", True))},
+                    review_agent_id="qa_engineer_agent",
+                    max_revisions=2,
+                ),
+                AgencyTaskNode(
+                    task_id="t_frontend",
+                    objective="Implement TaskFlow frontend interface & API client",
+                    agent_id="frontend_developer_agent",
+                    dependencies=["t_arch"],  # Runs in PARALLEL with t_backend!
+                ),
+                AgencyTaskNode(
+                    task_id="t_integration",
+                    objective="Verify frontend/backend API contract compatibility and JavaScript syntax",
+                    agent_id="integration_engineer_agent",
+                    dependencies=["t_backend", "t_frontend"],
+                ),
+                AgencyTaskNode(
+                    task_id="t_sec_audit",
+                    objective="Run independent AST static security audit on generated codebase",
+                    agent_id="security_reviewer_agent",
+                    dependencies=["t_integration"],
+                    inputs={"review_mode": "code"},
+                ),
+                AgencyTaskNode(
+                    task_id="t_docs",
+                    objective="Publish final engineering summary & deliverable report",
+                    agent_id="technical_writer_agent",
+                    dependencies=["t_integration", "t_sec_audit"],
+                ),
+            ]
+
+        # Data Analysis Agency
+        return [
+            AgencyTaskNode(
+                task_id="t_analyze",
+                objective=f"Inspect, validate, analyze, and visualize dataset for: {objective}",
+                agent_id="data_analyst_agent",
+                dependencies=[],
+                inputs={
+                    "dataset_path": opts.get("dataset_path"),
+                    "group_by": opts.get("group_by"),
+                    "value_column": opts.get("value_column"),
+                },
+                review_agent_id="security_reviewer_agent",
+                review_inputs={"review_mode": "data"},
+                max_revisions=2,
+            ),
+            AgencyTaskNode(
+                task_id="t_ai_notes",
+                objective="Document local compute & reproducibility parameters",
+                agent_id="ai_engineer_agent",
+                dependencies=[],  # Runs in PARALLEL with t_analyze!
+            ),
+            AgencyTaskNode(
+                task_id="t_report",
+                objective="Write evidence-based data analysis report referencing SVG visualizations",
+                agent_id="technical_writer_agent",
+                dependencies=["t_analyze", "t_ai_notes"],
+            ),
+        ]
+
+    def generate_llm_plan(
+        self,
+        *,
+        objective: str,
+        agency_type: str,
+        options: dict[str, Any] | None = None,
+        max_plan_revisions: int = 2,
+    ) -> tuple[list[AgencyTaskNode] | None, list[dict[str, Any]]]:
+        """Ask the centralized ModelScheduler to generate a dynamic DAG plan; reject & revise invalid plans."""
+        valid_ids = set(SPECIALIST_PROFILES.keys())
+        plan_events: list[dict[str, Any]] = []
+        prior_errors: list[str] = []
+        opts = options or {}
+
+        for rev in range(max_plan_revisions + 1):
+            err_hint = f"\nPrevious plan was REJECTED for these errors (fix them): {prior_errors}" if prior_errors else ""
+            inf = self._scheduler.generate(
+                agent_id="agency_manager",
+                system_prompt=(
+                    "You are the AI-OS Agency Manager. Decompose the objective into a valid DAG of tasks "
+                    f"using ONLY these specialist agent_ids: {sorted(valid_ids)}.\n"
+                    'Return ONLY JSON: {"agency_type": "...", "rationale": "...", '
+                    '"tasks": [{"task_id": "t1", "objective": "...", "agent_id": "...", '
+                    '"dependencies": [], "review_agent_id": null, "fallback_agent_id": null}]}'
+                ),
+                user_prompt=f"Objective: {objective}\nPreferred agency_type: {agency_type}{err_hint}",
+                max_tokens=900,
+                json_mode=True,
+                allow_network=True,
+            )
+            if not inf.success:
+                plan_events.append({"event": "manager_plan_llm_failed", "revision": rev, "llm_inference": inf.to_telemetry()})
+                return None, plan_events
+
+            parsed_plan, validation_errors = parse_and_validate_manager_plan(inf.content, valid_ids)
+            if parsed_plan is None:
+                prior_errors = validation_errors
+                plan_events.append(
+                    {
+                        "event": "manager_plan_rejected",
+                        "revision": rev,
+                        "errors": validation_errors,
+                        "llm_inference": inf.to_telemetry(),
+                    }
+                )
+                continue
+
+            nodes = [
+                AgencyTaskNode(
+                    task_id=t.task_id,
+                    objective=t.objective,
+                    agent_id=t.agent_id,
+                    dependencies=list(t.dependencies),
+                    inputs=dict(opts) if t.agent_id in {"backend_developer_agent", "data_analyst_agent", "research_agent"} else {},
+                    review_agent_id=t.review_agent_id,
+                    review_inputs={"review_mode": "research" if agency_type == "research" else ("data" if agency_type == "data_analysis" else "code")},
+                    fallback_agent_id=t.fallback_agent_id,
+                )
+                for t in parsed_plan.tasks
+            ]
+            plan_events.append(
+                {
+                    "event": "manager_plan_accepted",
+                    "revision": rev,
+                    "rationale": parsed_plan.rationale,
+                    "task_count": len(nodes),
+                    "llm_inference": inf.to_telemetry(),
+                }
+            )
+            return nodes, plan_events
+
+        return None, plan_events
+
+    def run_agency(
+        self,
+        *,
+        principal: Principal,
+        objective: str,
+        session_id: str | None = None,
+        agency_type: AgencyType = "auto",
+        options: dict[str, Any] | None = None,
+        fault_injector: FaultInjector | None = None,
+        allow_deterministic_fallback: bool = True,
+    ) -> dict[str, Any]:
+        """Execute a complete multi-agent agency workflow with preflight checks, dynamic LLM planning, and durable SQLite persistence."""
+        run_id = f"run_{uuid.uuid4().hex[:12]}"
+        sid = session_id or f"sess_{uuid.uuid4().hex[:12]}"
+        resolved_type = self.detect_agency_type(objective, agency_type)
+        trace_events: list[dict[str, Any]] = []
+        plan_source = "deterministic_fallback"
+
+        # Phase 2: Pre-flight Ollama verification when live LLM is enabled
+        if self.runtime.use_live_ollama:
+            preflight = self._scheduler.preflight_check(run_inference_probe=False, timeout=2.0)
+            trace_events.append({"event": "ollama_preflight", **preflight.to_dict()})
+            if not preflight.ready_for_llm and not allow_deterministic_fallback:
+                err_msg = (
+                    f"Ollama preflight failed ({preflight.error}). "
+                    "Explicitly confirm allow_deterministic_fallback=True to proceed without live LLM."
+                )
+                self._persist_run(
+                    run_id=run_id,
+                    owner_id=principal.owner_id,
+                    session_id=sid,
+                    objective=objective,
+                    agency_type=resolved_type,
+                    state="NEEDS_FALLBACK_DECISION",
+                    plan=[],
+                    trace=trace_events,
+                    artifacts=[],
+                    final_report="",
+                    error=err_msg,
+                )
+                return self.get_run(principal.owner_id, run_id)  # type: ignore[return-value]
+
+            if preflight.ready_for_llm:
+                llm_nodes, plan_events = self.generate_llm_plan(
+                    objective=objective,
+                    agency_type=resolved_type,
+                    options=options,
+                )
+                trace_events.extend(plan_events)
+                if llm_nodes:
+                    nodes = llm_nodes
+                    plan_source = "llm_dynamic_plan"
+                else:
+                    nodes = self.build_agency_plan(objective=objective, agency_type=resolved_type, options=options)
+            else:
+                nodes = self.build_agency_plan(objective=objective, agency_type=resolved_type, options=options)
+        else:
+            nodes = self.build_agency_plan(objective=objective, agency_type=resolved_type, options=options)
+
+        trace_events.append({"event": "plan_finalized", "plan_source": plan_source, "task_count": len(nodes)})
+        owner_slug = normalize_owner_id(principal.owner_id)
+        workspace_subdir = f"owners/{owner_slug}/projects/{run_id}"
+        (self._workspace_root / workspace_subdir).mkdir(parents=True, exist_ok=True)
+        # Wire DecisionEngine into real Agency execution (persists auditable decision_records!)
+        primary_cap = (
+            "data_validation"
+            if resolved_type == "data_analysis"
+            else ("backend_coding" if resolved_type == "software_engineering" else "competitor_analysis")
+        )
+        lead_decision = self._decision_engine.select_agent_for_capability(
+            owner_id=principal.owner_id,
+            required_capability=primary_cap,
+            max_risk="high",
+            entity_type="specialist",
+            principal=principal,
+            run_id=run_id,
+            step_id="lead_selection",
+        )
+        trace_events.append({"event": "decision_recorded", **lead_decision.to_dict()})
+        self._event_bus.emit(
+            run_id=run_id,
+            owner_id=principal.owner_id,
+            stage="planning",
+            event_type="plan_finalized",
+            status="running",
+            payload={"agency_type": resolved_type, "plan_source": plan_source, "task_count": len(nodes)},
+        )
+        cancel_event = threading.Event()
+        with self._cancel_lock:
+            self._cancel_events[run_id] = cancel_event
+
+        self._persist_run(
+            run_id=run_id,
+            owner_id=principal.owner_id,
+            session_id=sid,
+            objective=objective,
+            agency_type=resolved_type,
+            state="RUNNING",
+            plan=[n.to_dict() for n in nodes],
+            trace=trace_events,
+            artifacts=[],
+            final_report="",
+        )
+        all_artifacts: list[dict[str, Any]] = []
+        completed_outputs: dict[str, AgentResult] = {}
+        failed_tasks: dict[str, str] = {}
+        lock = threading.Lock()
+
+        def execute_node(node: AgencyTaskNode) -> tuple[AgencyTaskNode, AgentResult]:
+            active_agent_id = node.agent_id
+            last_result: AgentResult | None = None
+            attempts_allowed = 1 + max(0, node.max_retries)
+
+            # Retry & fallback reassignment loop for transient/agent execution errors
+            for attempt in range(1, attempts_allowed + 1):
+                if fault_injector is not None:
+                    injected_err = fault_injector(active_agent_id, attempt)
+                    if injected_err:
+                        with lock:
+                            trace_events.append(
+                                {
+                                    "event": "agent_failure",
+                                    "task_id": node.task_id,
+                                    "agent_id": active_agent_id,
+                                    "attempt": attempt,
+                                    "error": injected_err,
+                                }
+                            )
+                        last_result = AgentResult(
+                            agent_id=active_agent_id,
+                            task_id=node.task_id,
+                            context_id=f"ctx_{uuid.uuid4().hex[:10]}",
+                            success=False,
+                            summary=f"{active_agent_id} failed on attempt {attempt}: {injected_err}",
+                            error=injected_err,
+                        )
+                        if attempt == attempts_allowed and node.fallback_agent_id and active_agent_id != node.fallback_agent_id:
+                            with lock:
+                                trace_events.append(
+                                    {
+                                        "event": "task_reassigned",
+                                        "task_id": node.task_id,
+                                        "from_agent": active_agent_id,
+                                        "to_agent": node.fallback_agent_id,
+                                    }
+                                )
+                            active_agent_id = node.fallback_agent_id
+                            # Execute fallback once
+                            profile = SPECIALIST_PROFILES[active_agent_id]
+                            fb_ctx = AgentExecutionContext(
+                                context_id=f"ctx_{uuid.uuid4().hex[:10]}",
+                                run_id=run_id,
+                                task_id=node.task_id,
+                                agent_id=active_agent_id,
+                                owner_id=principal.owner_id,
+                                session_id=sid,
+                                workspace_subdir=workspace_subdir,
+                                objective=node.objective,
+                                inputs=dict(node.inputs),
+                                upstream_artifacts=list(all_artifacts),
+                            )
+                            last_result = self.runtime.run_agent(profile=profile, ctx=fb_ctx, principal=principal)
+                            with lock:
+                                trace_events.append({"event": "agent_executed", **last_result.to_dict()})
+                                all_artifacts.extend(last_result.artifacts)
+                            break
+                        continue
+
+                # Reviewer-and-Correction Loop (bounded by node.max_revisions)
+                reviewer_feedback: list[str] = []
+                max_rev = max(0, min(node.max_revisions, 3)) if node.review_agent_id else 0
+
+                for rev in range(0, max_rev + 1):
+                    profile = SPECIALIST_PROFILES[active_agent_id]
+                    agent_ctx = AgentExecutionContext(
+                        context_id=f"ctx_{uuid.uuid4().hex[:10]}",
+                        run_id=run_id,
+                        task_id=node.task_id,
+                        agent_id=active_agent_id,
+                        owner_id=principal.owner_id,
+                        session_id=sid,
+                        workspace_subdir=workspace_subdir,
+                        objective=node.objective,
+                        inputs=dict(node.inputs),
+                        upstream_artifacts=list(all_artifacts),
+                        reviewer_feedback=list(reviewer_feedback),
+                        revision=rev,
+                        cancel_event=cancel_event,
+                    )
+                    prod_res = self.runtime.run_agent(profile=profile, ctx=agent_ctx, principal=principal)
+                    last_result = prod_res
+                    with lock:
+                        trace_events.append(
+                            {"event": "agent_executed", "revision": rev, **prod_res.to_dict()}
+                        )
+                        all_artifacts.extend(prod_res.artifacts)
+                    self._event_bus.emit(
+                        run_id=run_id,
+                        owner_id=principal.owner_id,
+                        stage="execution",
+                        event_type="agent_executed",
+                        status="ok" if prod_res.success else "failed",
+                        agent_id=profile.agent_id,
+                        payload={"task_id": node.task_id, "revision": rev, "execution_mode": prod_res.execution_mode},
+                    )
+
+                    if not prod_res.success or not node.review_agent_id:
+                        break
+
+                    # Independent Reviewer evaluation
+                    rev_profile = SPECIALIST_PROFILES[node.review_agent_id]
+                    rev_ctx = AgentExecutionContext(
+                        context_id=f"ctx_{uuid.uuid4().hex[:10]}",
+                        run_id=run_id,
+                        task_id=f"{node.task_id}_review_r{rev}",
+                        agent_id=rev_profile.agent_id,
+                        owner_id=principal.owner_id,
+                        session_id=sid,
+                        workspace_subdir=workspace_subdir,
+                        objective=f"Independently review {node.task_id} (rev {rev})",
+                        inputs=dict(node.review_inputs),
+                        upstream_artifacts=list(prod_res.artifacts),
+                        revision=rev,
+                    )
+                    rev_res = self.runtime.run_agent(profile=rev_profile, ctx=rev_ctx, principal=principal)
+                    with lock:
+                        trace_events.append(
+                            {"event": "reviewer_evaluated", "target_task_id": node.task_id, "revision": rev, **rev_res.to_dict()}
+                        )
+                        all_artifacts.extend(rev_res.artifacts)
+
+                    if rev_res.approved:
+                        prod_res.approved = True
+                        break
+
+                    reviewer_feedback = list(rev_res.defects) or ["Reviewer rejected output without details."]
+                    if rev == max_rev:
+                        # Exhausted revision budget -> fail honestly (no false success!)
+                        prod_res.success = False
+                        prod_res.approved = False
+                        prod_res.defects = reviewer_feedback
+                        prod_res.error = f"Rejected by {rev_profile.agent_id} after {max_rev} revision(s): {'; '.join(reviewer_feedback)}"
+
+                if last_result and last_result.success:
+                    break
+
+            assert last_result is not None
+            return node, last_result
+
+        # Dependency-aware DAG execution with parallel execution, cancellation checks, and mid-run checkpoints
+        remaining = list(nodes)
+        cancelled = False
+        try:
+            while remaining:
+                if cancel_event.is_set():
+                    cancelled = True
+                    trace_events.append({"event": "agency_run_cancelled", "remaining_tasks": [n.task_id for n in remaining]})
+                    break
+
+                ready = [n for n in remaining if all(dep in completed_outputs for dep in n.dependencies)]
+                blocked_by_failure = [n for n in remaining if any(dep in failed_tasks for dep in n.dependencies)]
+
+                for bn in blocked_by_failure:
+                    failed_tasks[bn.task_id] = f"Skipped because dependency failed: {[d for d in bn.dependencies if d in failed_tasks]}"
+                    trace_events.append({"event": "task_skipped_dependency_failed", "task_id": bn.task_id, "agent_id": bn.agent_id})
+                    remaining.remove(bn)
+
+                if not ready:
+                    for stuck in list(remaining):
+                        failed_tasks[stuck.task_id] = "Unresolvable dependency in plan."
+                        remaining.remove(stuck)
+                    break
+
+                if len(ready) > 1:
+                    trace_events.append({"event": "parallel_batch_started", "task_ids": [n.task_id for n in ready]})
+                    with ThreadPoolExecutor(max_workers=min(len(ready), 4)) as pool:
+                        batch_results = list(pool.map(execute_node, ready))
+                else:
+                    batch_results = [execute_node(ready[0])]
+
+                for node, res in batch_results:
+                    remaining.remove(node)
+                    if res.success:
+                        completed_outputs[node.task_id] = res
+                    else:
+                        failed_tasks[node.task_id] = res.error or res.summary
+
+                # Mid-run durable SQLite checkpoint after each completed DAG wave (P1.3)
+                self._persist_run(
+                    run_id=run_id,
+                    owner_id=principal.owner_id,
+                    session_id=sid,
+                    objective=objective,
+                    agency_type=resolved_type,
+                    state="RUNNING",
+                    plan=[n.to_dict() for n in nodes],
+                    trace=trace_events,
+                    artifacts=all_artifacts,
+                    final_report="",
+                )
+        finally:
+            with self._cancel_lock:
+                self._cancel_events.pop(run_id, None)
+
+        # Determine honest final state (NO false success!)
+        if cancelled:
+            final_state = "CANCELLED"
+            final_error = "Cancelled by user."
+        elif not failed_tasks:
+            final_state = "COMPLETED"
+            final_error = None
+        elif completed_outputs:
+            final_state = "PARTIAL_FAILURE"
+            final_error = "; ".join(f"{k}: {v}" for k, v in failed_tasks.items())
+        else:
+            final_state = "FAILED"
+            final_error = "; ".join(f"{k}: {v}" for k, v in failed_tasks.items())
+
+        # Extract final report markdown if writer ran & run independent VerificationEngine check
+        final_report = ""
+        for res in completed_outputs.values():
+            if res.agent_id == "technical_writer_agent" and res.data.get("report_markdown"):
+                final_report = str(res.data["report_markdown"])
+                break
+
+        # Collect actual QA / Security tool outcomes for evidence-backed VerificationEngine check
+        last_test_tool = None
+        last_scan_tool = None
+        for ev in trace_events:
+            for tc in ev.get("tool_calls", []) or []:
+                if tc.get("tool") == "sandbox_run_tests":
+                    last_test_tool = tc
+                elif tc.get("tool") == "security_static_scan":
+                    last_scan_tool = tc
+
+        if resolved_type == "software_engineering" and (last_test_tool is not None or last_scan_tool is not None):
+            v_code = VerificationEngine.verify_coding_evidence(
+                test_tool_outcome=last_test_tool,
+                static_scan_outcome=last_scan_tool,
+                agent_reported=(final_state == "COMPLETED"),
+            )
+            trace_events.append({"event": "independent_coding_verification", **v_code.to_dict()})
+
+        report_path = self._workspace_root / workspace_subdir / "final_report.md"
+        if report_path.is_file():
+            v_rep = VerificationEngine.verify_file_artifact(
+                report_path,
+                min_bytes=20,
+                agent_reported=(final_state == "COMPLETED"),
+                tool_reported=True,
+            )
+            trace_events.append({"event": "independent_verification", **v_rep.to_dict()})
+        self._decision_engine.record_outcome(lead_decision.decision_id, verified_success=(final_state == "COMPLETED"))
+        self._event_bus.emit(
+            run_id=run_id,
+            owner_id=principal.owner_id,
+            stage="lifecycle",
+            event_type="run_completed" if final_state == "COMPLETED" else ("run_cancelled" if final_state == "CANCELLED" else "run_failed"),
+            status=final_state.lower(),
+            payload={"completed": list(completed_outputs.keys()), "failed": list(failed_tasks.keys())},
+        )
+
+        self._persist_run(
+            run_id=run_id,
+            owner_id=principal.owner_id,
+            session_id=sid,
+            objective=objective,
+            agency_type=resolved_type,
+            state=final_state,
+            plan=[n.to_dict() for n in nodes],
+            trace=trace_events,
+            artifacts=all_artifacts,
+            final_report=final_report,
+            error=final_error,
+        )
+        self._db.record_audit(
+            event_type="agency_run",
+            outcome=final_state.lower(),
+            owner_id=principal.owner_id,
+            request_id=run_id,
+            resource=resolved_type,
+            details={"completed": list(completed_outputs.keys()), "failed": list(failed_tasks.keys())},
+        )
+        return self.get_run(principal.owner_id, run_id)  # type: ignore[return-value]
+
+    def _persist_run(
+        self,
+        *,
+        run_id: str,
+        owner_id: str,
+        session_id: str,
+        objective: str,
+        agency_type: str,
+        state: str,
+        plan: list[dict[str, Any]],
+        trace: list[dict[str, Any]],
+        artifacts: list[dict[str, Any]],
+        final_report: str,
+        error: str | None = None,
+    ) -> None:
+        now = time.time()
+        with self._db.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO agency_runs (
+                    run_id, owner_id, session_id, objective, agency_type, state,
+                    plan_json, trace_json, artifacts_json, final_report, error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    state = excluded.state,
+                    plan_json = excluded.plan_json,
+                    trace_json = excluded.trace_json,
+                    artifacts_json = excluded.artifacts_json,
+                    final_report = excluded.final_report,
+                    error = excluded.error,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    run_id,
+                    owner_id,
+                    session_id,
+                    objective,
+                    agency_type,
+                    state,
+                    json.dumps(plan, ensure_ascii=False, default=str),
+                    json.dumps(trace, ensure_ascii=False, default=str),
+                    json.dumps(artifacts, ensure_ascii=False, default=str),
+                    final_report,
+                    error,
+                    now,
+                    now,
+                ),
+            )
+
+    def get_run(self, owner_id: str, run_id: str) -> dict[str, Any] | None:
+        with self._db.connection() as conn:
+            row = conn.execute("SELECT * FROM agency_runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        if row["owner_id"] != owner_id:
+            raise OwnershipError("Agency run belongs to a different principal.")
+        return self._row_to_run(row)
+
+    def list_runs(self, owner_id: str, limit: int = 30) -> list[dict[str, Any]]:
+        limit = max(1, min(limit, 100))
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM agency_runs WHERE owner_id = ? ORDER BY updated_at DESC LIMIT ?",
+                (owner_id, limit),
+            ).fetchall()
+        return [self._row_to_run(r) for r in rows]
+
+    @staticmethod
+    def _row_to_run(row) -> dict[str, Any]:
+        return {
+            "run_id": row["run_id"],
+            "owner_id": row["owner_id"],
+            "session_id": row["session_id"],
+            "objective": row["objective"],
+            "agency_type": row["agency_type"],
+            "state": row["state"],
+            "plan": json.loads(row["plan_json"] or "[]"),
+            "trace": json.loads(row["trace_json"] or "[]"),
+            "artifacts": json.loads(row["artifacts_json"] or "[]"),
+            "final_report": row["final_report"],
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+
+agency_manager = AgencyManager(use_live_ollama=True)

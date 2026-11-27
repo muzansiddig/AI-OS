@@ -1,33 +1,51 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-from app.schemas import PromptRequest
-from app.adapter import adapter
+"""FastAPI entrypoint for the multi-role CrewAI collaborative service."""
 
-app = FastAPI(
-    title="CrewAI Service",
-    version="0.1.0",
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Request
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from app.adapter import adapter
+from services.common.service_runtime import (
+    AgentTaskRequest,
+    ServiceExecutionError,
+    safe_error_response,
 )
+
+app = FastAPI(title="AI-OS Multi-Role Collaboration Service (CrewAI)", version="2.0.0")
+
+
+@app.exception_handler(ServiceExecutionError)
+async def service_error_handler(request: Request, exc: ServiceExecutionError):
+    return safe_error_response(
+        "crewai",
+        exc.status_code,
+        exc.error_code,
+        exc.message,
+        request.headers.get("x-request-id", "-"),
+    )
 
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    return JSONResponse(
-        status_code=500,
-        content={
-            "success": False,
-            "service": "crewai",
-            "error": "internal_server_error",
-            "message": str(exc),
-        },
+    return safe_error_response(
+        "crewai",
+        500,
+        "internal_server_error",
+        "Internal multi-agent service error.",
+        request.headers.get("x-request-id", "-"),
     )
 
 
 @app.get("/")
 def root():
-    return {
-        "status": "running",
-        "service": "crewai",
-    }
+    return {"status": "running", "service": "crewai", "version": "2.0.0"}
 
 
 @app.get("/health")
@@ -37,15 +55,37 @@ def health():
         "service": "crewai",
         "model": adapter.model,
         "ollama_base_url": adapter.ollama_base_url,
+        "sdk_available": adapter.sdk_available,
+        "concurrency": {
+            "active": adapter.guard.active_count(),
+            "max": adapter.guard.max_concurrency,
+        },
     }
 
 
+@app.get("/capabilities")
+def capabilities():
+    return adapter.capabilities()
+
+
 @app.post("/chat")
-def chat(request: PromptRequest):
+def chat(
+    request: AgentTaskRequest,
+    _req_id: str = Depends(adapter.guard.verify_internal_request),
+):
     return adapter.chat(
         prompt=request.prompt,
         context=request.context,
         artifacts=request.artifacts,
         workspace=request.workspace,
         previous_results=request.previous_results,
+        task_id=request.task_id,
     )
+
+
+@app.post("/cancel/{task_id}")
+def cancel(
+    task_id: str,
+    _req_id: str = Depends(adapter.guard.verify_internal_request),
+):
+    return {"service": "crewai", "task_id": task_id, "cancelled": adapter.guard.cancel_task(task_id)}

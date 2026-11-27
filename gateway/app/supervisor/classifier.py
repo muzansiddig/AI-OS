@@ -1,88 +1,45 @@
-import re
+"""Backward-compatible wrapper around the safe IntentEngine."""
+
+from __future__ import annotations
+
 from typing import NamedTuple
+
+from app.routing.intent_engine import IntentDecision, IntentEngine, intent_engine
 
 
 class IntentResult(NamedTuple):
     intent: str
     suggested_services: list[str]
     confidence: float
+    action: str = "safe_fallback"
+    risk_level: str = "low"
+    requires_approval: bool = False
+    reason: str = ""
+    clarification_question: str | None = None
+    security_flags: list[str] = []
 
 
 class IntentClassifier:
+    """Delegates all classification to the safe, policy-aware IntentEngine."""
 
-    def _matches_any(self, text: str, keywords: list[str]) -> bool:
-        for kw in keywords:
-            if " " in kw:
-                if kw in text:
-                    return True
-            else:
-                pattern = r"\b" + re.escape(kw) + r"\b"
-                if re.search(pattern, text, re.IGNORECASE):
-                    return True
-        return False
+    def __init__(self, engine: IntentEngine | None = None) -> None:
+        self._engine = engine or intent_engine
+
+    def classify_decision(self, prompt: str) -> IntentDecision:
+        return self._engine.classify(prompt)
 
     def classify(self, prompt: str) -> IntentResult:
-        text = prompt.lower()
-
-        # Web Browsing & Automation Intent
-        browser_keywords = [
-            "browser", "web", "scrape", "github", "google", "linkedin",
-            "youtube", "chrome", "website", "url", "search online", "browse"
-        ]
-        if self._matches_any(text, browser_keywords):
-            return IntentResult(
-                intent="web_browsing",
-                suggested_services=["browser_use"],
-                confidence=0.85,
-            )
-
-        # Software Engineering & Repository Coding Intent
-        code_keywords = [
-            "react", "flutter", "django", "fastapi", "code", "coding",
-            "software", "app", "debug", "repository", "refactor", "bug"
-        ]
-        if self._matches_any(text, code_keywords):
-            return IntentResult(
-                intent="code_generation",
-                suggested_services=["openhands"],
-                confidence=0.85,
-            )
-
-        # Multi-Agent Workflow Intent
-        crew_keywords = ["agent", "workflow", "crew", "team", "multi_agent"]
-        if self._matches_any(text, crew_keywords):
-            return IntentResult(
-                intent="multi_agent_workflow",
-                suggested_services=["crewai"],
-                confidence=0.8,
-            )
-
-        # Autonomous Task & Research Intent
-        autogpt_keywords = ["autonomous", "autogpt", "goal", "planning", "research"]
-        if self._matches_any(text, autogpt_keywords):
-            return IntentResult(
-                intent="autonomous_task",
-                suggested_services=["autogpt"],
-                confidence=0.85,
-            )
-
-        # Terminal & OS Execution Intent
-        terminal_keywords = [
-            "terminal", "cmd", "powershell", "bash", "os", "folder", "dir",
-            "file", "script", "command", "afteh", "افتح", "شغل", "احذف", "انسخ"
-        ]
-        if self._matches_any(text, terminal_keywords):
-            return IntentResult(
-                intent="terminal_command",
-                suggested_services=["open_interpreter"],
-                confidence=0.9,
-            )
-
-        # Default Fallback Intent
+        decision = self._engine.classify(prompt)
         return IntentResult(
-            intent="general_task",
-            suggested_services=["open_interpreter"],
-            confidence=0.5,
+            intent=decision.intent.value,
+            suggested_services=list(decision.suggested_services),
+            confidence=decision.confidence,
+            action=decision.action.value,
+            risk_level=decision.risk_level.value,
+            requires_approval=decision.requires_approval,
+            reason=decision.reason,
+            clarification_question=decision.clarification_question,
+            security_flags=list(decision.security_flags),
         )
 
 

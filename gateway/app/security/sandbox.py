@@ -1,0 +1,357 @@
+"""Execution sandboxing status and strictly allowlisted subprocess runner.
+
+IMPORTANT SECURITY HONESTY:
+- An application-level command allowlist + scrubbed environment + workspace jail is a
+  defense-in-depth control, NOT operating-system-level container sandboxing.
+- Unrestricted host shell or arbitrary Python execution is DISABLED by default unless an
+  enforceable OS sandbox (e.g., verified Docker isolation) is active.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from app.config import settings
+from app.security.workspace_jail import WorkspaceJail, WorkspaceViolation, is_protected_relative_path
+
+MAX_OUTPUT_CHARS = 20_000
+DEFAULT_TIMEOUT_SECONDS = 120.0
+
+# Strictly allowlisted Python modules permitted for automated test/validation execution
+ALLOWED_PYTHON_MODULES = frozenset({"unittest", "pytest", "compileall", "py_compile"})
+
+ALLOWED_ENV_KEYS = frozenset(
+    {
+        "COMSPEC",
+        "HOME",
+        "LANG",
+        "LOCALAPPDATA",
+        "NUMBER_OF_PROCESSORS",
+        "OS",
+        "PATH",
+        "PATHEXT",
+        "PROCESSOR_ARCHITECTURE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "SYSTEMDRIVE",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "WINDIR",
+    }
+)
+
+
+@dataclass(frozen=True)
+class SandboxStatus:
+    """Honest declaration of active execution isolation capabilities."""
+
+    mode: str
+    os_sandbox_enforced: bool
+    unrestricted_execution_enabled: bool
+    backend: str
+    notes: str
+
+
+@dataclass(frozen=True)
+class SubprocessResult:
+    command: str
+    returncode: int
+    stdout: str
+    stderr: str
+    output: str
+    timed_out: bool = False
+    resource_limits_applied: bool = False
+
+    @property
+    def passed(self) -> bool:
+        return self.returncode == 0 and not self.timed_out
+
+
+def _attach_windows_job_limits(pid: int, *, max_memory_mb: int = 512, max_processes: int = 16) -> int | None:
+    """Apply Windows JobObject memory & process-tree caps (resource DoS cap ONLY — NOT filesystem/network sandbox).
+
+    Gracefully returns None if OS/nested-job policy denies assignment.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+        JobObjectExtendedLimitInformation = 9
+        PROCESS_SET_QUOTA = 0x0100
+        PROCESS_TERMINATE = 0x0001
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [(f, ctypes.c_uint64) for f in ("ReadOperationCount", "WriteOperationCount", "OtherOperationCount", "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        hjob = kernel32.CreateJobObjectW(None, None)
+        if not hjob:
+            return None
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = (
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        )
+        info.BasicLimitInformation.ActiveProcessLimit = max(2, max_processes)
+        info.ProcessMemoryLimit = max(64, max_memory_mb) * 1024 * 1024
+        ok_set = kernel32.SetInformationJobObject(
+            hjob, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+        )
+        if not ok_set:
+            kernel32.CloseHandle(hjob)
+            return None
+        hproc = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, int(pid))
+        if not hproc:
+            kernel32.CloseHandle(hjob)
+            return None
+        try:
+            ok_assign = kernel32.AssignProcessToJobObject(hjob, hproc)
+        finally:
+            kernel32.CloseHandle(hproc)
+        if not ok_assign:
+            kernel32.CloseHandle(hjob)
+            return None
+        return int(hjob)
+    except Exception:
+        return None
+
+
+def _close_windows_job(hjob: int | None) -> None:
+    if hjob and os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(hjob)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
+class CommandPolicyError(PermissionError):
+    """Raised when a command violates the allowlisted execution policy."""
+
+
+def detect_sandbox_status() -> SandboxStatus:
+    """Report honestly whether OS-level sandboxing is actually enforceable in this environment."""
+    requested_mode = settings.sandbox_mode
+    if requested_mode == "docker":
+        docker_bin = shutil.which("docker")
+        if docker_bin:
+            try:
+                proc = subprocess.run(
+                    [docker_bin, "info", "--format", "{{.ServerVersion}}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    shell=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    return SandboxStatus(
+                        mode="docker",
+                        os_sandbox_enforced=True,
+                        unrestricted_execution_enabled=False,
+                        backend=f"docker:{proc.stdout.strip()}",
+                        notes="Docker daemon reachable; container isolation available.",
+                    )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return SandboxStatus(
+            mode="restricted",
+            os_sandbox_enforced=False,
+            unrestricted_execution_enabled=False,
+            backend="restricted_subprocess",
+            notes="Docker requested but daemon unreachable; fell back to restricted allowlisted mode with unrestricted execution disabled.",
+        )
+
+    return SandboxStatus(
+        mode="restricted",
+        os_sandbox_enforced=False,
+        unrestricted_execution_enabled=False,
+        backend="restricted_subprocess",
+        notes=(
+            "Application-level workspace jail, scrubbed environment, and strict command allowlist active. "
+            "No OS container sandbox verified; unrestricted host shell/code execution is disabled."
+        ),
+    )
+
+
+def scrubbed_environment(workspace: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a minimal environment stripping credentials, API keys, and tokens."""
+    env = {k: v for k, v in os.environ.items() if k.upper() in ALLOWED_ENV_KEYS}
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["AI_OS_SANDBOX_MODE"] = "restricted"
+    env["AI_OS_WORKSPACE"] = str(workspace)
+    if extra:
+        for k, v in extra.items():
+            env[k] = v
+    return env
+
+
+def validate_allowlisted_test_command(command: list[str], workspace_root: Path) -> list[str]:
+    """Validate that a test/validation command conforms strictly to the safe allowlist.
+
+    Permitted forms:
+      - [python_exe, "-m", <unittest|pytest|compileall|py_compile>, <safe args...>]
+      - ["pytest", <safe args...>]
+
+    Explicitly rejects:
+      - `python -c ...` or arbitrary `.py` script execution
+      - Shell interpreters (cmd, powershell, bash, sh, pwsh)
+      - Git, curl, wget, ssh, network or destructive OS tools
+      - Path traversal (`..`) or protected paths (`.git`, `.env`, `.ssh`, `.aws`)
+    """
+    if not command or any(not isinstance(part, str) or not part.strip() for part in command):
+        raise CommandPolicyError("Command must be a non-empty list of non-empty argument strings.")
+
+    jail = WorkspaceJail(workspace_root)
+    raw_exe = command[0].strip()
+    exe_name = Path(raw_exe).name.lower()
+    if exe_name.endswith(".exe"):
+        exe_name = exe_name[:-4]
+
+    args = command[1:]
+
+    if exe_name in {"python", "python3", "py"}:
+        if len(args) < 2 or args[0] != "-m":
+            raise CommandPolicyError(
+                f"Only 'python -m <allowed_module>' is permitted; rejected: {command[0]} {' '.join(args[:2])}"
+            )
+        module_name = args[1].strip()
+        if module_name not in ALLOWED_PYTHON_MODULES:
+            raise CommandPolicyError(
+                f"Python module '{module_name}' is not in allowlist {sorted(ALLOWED_PYTHON_MODULES)}."
+            )
+        remaining_args = args[2:]
+        resolved_exe = sys.executable if raw_exe.lower() in {"python", "python3"} else raw_exe
+        normalized_cmd = [resolved_exe, "-m", module_name, *remaining_args]
+    elif exe_name == "pytest":
+        remaining_args = args
+        normalized_cmd = [sys.executable, "-m", "pytest", *remaining_args]
+    else:
+        raise CommandPolicyError(
+            f"Executable '{command[0]}' is not permitted by the strict test-runner allowlist."
+        )
+
+    # Validate every remaining argument against traversal, code-injection flags, and protected paths
+    forbidden_flags = {"-c", "--eval", "-o", "--import-mode=importlib"}
+    for arg in remaining_args:
+        if "\x00" in arg:
+            raise CommandPolicyError("Null byte in command argument.")
+        low = arg.replace("\\", "/").lower()
+        if low in forbidden_flags or low.startswith("-c"):
+            raise CommandPolicyError(f"Forbidden argument flag: '{arg}'.")
+        if ".." in low.split("/") or low.startswith("../") or "/../" in low:
+            raise CommandPolicyError(f"Path traversal not permitted in argument: '{arg}'.")
+        if is_protected_relative_path(low):
+            raise CommandPolicyError(f"Argument references a protected path: '{arg}'.")
+        # If argument looks like an absolute path, verify it is inside workspace_root
+        if not arg.startswith("-") and (Path(arg).is_absolute() or ":" in arg):
+            try:
+                jail.resolve_path(arg)
+            except WorkspaceViolation as exc:
+                raise CommandPolicyError(str(exc)) from exc
+
+    return normalized_cmd
+
+
+def run_allowlisted_subprocess(
+    command: list[str],
+    cwd: Path,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    extra_env: dict[str, str] | None = None,
+    *,
+    allow_internal_git: bool = False,
+    max_memory_mb: int = 512,
+) -> SubprocessResult:
+    """Execute a validated subprocess with shell=False, scrubbed env, timeout, output cap, and Windows JobObject resource cap."""
+    resolved_cwd = Path(cwd).resolve()
+    if allow_internal_git:
+        if not command or command[0] != "git":
+            raise CommandPolicyError("allow_internal_git only permits internal git inspection.")
+        exec_cmd = list(command)
+    else:
+        exec_cmd = validate_allowlisted_test_command(command, resolved_cwd)
+
+    display = subprocess.list2cmdline(exec_cmd)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    hjob: int | None = None
+
+    proc = subprocess.Popen(
+        exec_cmd,
+        cwd=resolved_cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        shell=False,
+        env=scrubbed_environment(resolved_cwd, extra=extra_env),
+        creationflags=creationflags,
+    )
+    hjob = _attach_windows_job_limits(proc.pid, max_memory_mb=max_memory_mb)
+    try:
+        out_raw, err_raw = proc.communicate(timeout=timeout)
+        stdout = (out_raw or "")[-MAX_OUTPUT_CHARS:]
+        stderr = (err_raw or "")[-MAX_OUTPUT_CHARS:]
+        combined = (stdout + ("\n" if stdout and stderr else "") + stderr)[-MAX_OUTPUT_CHARS:]
+        return SubprocessResult(
+            command=display,
+            returncode=proc.returncode,
+            stdout=stdout,
+            stderr=stderr,
+            output=combined,
+            timed_out=False,
+            resource_limits_applied=(hjob is not None),
+        )
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out_raw, err_raw = proc.communicate()
+        stdout = (out_raw or "")[-MAX_OUTPUT_CHARS:]
+        stderr = (err_raw or "")[-MAX_OUTPUT_CHARS:]
+        combined = (stdout + stderr)[-MAX_OUTPUT_CHARS:]
+        return SubprocessResult(
+            command=display,
+            returncode=124,
+            stdout=stdout,
+            stderr=stderr,
+            output=combined,
+            timed_out=True,
+            resource_limits_applied=(hjob is not None),
+        )
+    finally:
+        _close_windows_job(hjob)

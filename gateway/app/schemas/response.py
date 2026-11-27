@@ -1,4 +1,9 @@
+"""Consistent response schemas for Gateway chat and orchestration endpoints."""
+
+from __future__ import annotations
+
 from typing import Any
+
 from pydantic import BaseModel, Field
 
 
@@ -9,12 +14,38 @@ class ServiceResult(BaseModel):
     error: str | None = None
     message: str | None = None
     url: str | None = None
+    duration_ms: float | None = None
+
+
+class StepSummary(BaseModel):
+    step_id: str
+    objective: str
+    agent_or_tool: str
+    dependencies: list[str] = Field(default_factory=list)
+    risk_level: str = "low"
+    state: str = "PENDING"
+    verified: bool = False
+    summary: str = ""
+    error: str | None = None
+    duration_ms: float | None = None
 
 
 class ChatResponse(BaseModel):
+    request_id: str
+    task_id: str
+    session_id: str
+    state: str
     prompt: str
-    intent: str | None = Field(default="general_task", description="Classified intent category")
-    plan: list[str]
-    results: dict[str, ServiceResult]
-    context: dict[str, Any]
-    artifacts: list[str]
+    intent: str
+    action: str
+    confidence: float
+    risk_level: str = "low"
+    requires_approval: bool = False
+    plan: list[str] = Field(default_factory=list)
+    steps: list[StepSummary] = Field(default_factory=list)
+    results: dict[str, ServiceResult] = Field(default_factory=dict)
+    response: str = ""
+    clarification_question: str | None = None
+    security_flags: list[str] = Field(default_factory=list)
+    context: dict[str, Any] = Field(default_factory=dict)
+    artifacts: list[dict[str, Any]] = Field(default_factory=list)

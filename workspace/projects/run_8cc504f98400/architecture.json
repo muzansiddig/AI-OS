@@ -1,0 +1,23 @@
+{
+  "api_prefix": "/api/v1",
+  "extra_task_fields": [
+    "priority",
+    "due_date"
+  ],
+  "modules": {
+    "backend": "projects/run_8cc504f98400/app/task_app.py",
+    "api": "projects/run_8cc504f98400/app/api.py",
+    "frontend": "projects/run_8cc504f98400/frontend/index.html",
+    "frontend_js": "projects/run_8cc504f98400/frontend/app.js",
+    "tests": "projects/run_8cc504f98400/tests/test_task_app.py"
+  },
+  "database": "SQLite WAL (schema_migrations, users, tokens, tasks with FK, CHECK constraints, indexes)",
+  "security_controls": [
+    "PBKDF2-HMAC-SHA256 salted password hashing (never plaintext)",
+    "Constant-time token lookup & owner_id enforcement on every CRUD operation",
+    "Strict parameterized SQL queries (zero f-string SQL interpolation)"
+  ],
+  "prd_loaded": true,
+  "requirements_loaded": true,
+  "llm_architecture_choices": {}
+}

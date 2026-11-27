@@ -1,54 +1,54 @@
+"""Honest, capability-annotated Service Registry for AI-OS V2."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
 from typing import Optional
+
 from app.config import settings
 from app.workspace import DOWNLOADS, PROJECTS, TEMP
 
 
+@dataclass
 class ServiceConfig:
+    name: str
+    port: int
+    workspace: str
+    capabilities: list[str]
+    description: str
+    risk_level: str = "medium"
+    requires_approval_for_write: bool = False
+    supports_cancellation: bool = True
+    enabled: bool = True
+    status: str = "unknown"
+    last_check: float | None = None
+    url: str = field(init=False)
 
-    def __init__(
-        self,
-        name: str,
-        port: int,
-        workspace: str,
-        capabilities: list[str],
-        description: str,
-        enabled: bool = True,
-    ):
-        self.name = name
-        self.port = port
-        self.url = f"http://127.0.0.1:{port}"
-        self.workspace = workspace
-        self.capabilities = capabilities
-        self.description = description
-        self.enabled = enabled
-        self.status = "unknown"
-        self.last_check = None
+    def __post_init__(self) -> None:
+        self.url = f"http://127.0.0.1:{self.port}"
 
 
 class ServiceRegistry:
+    """Central registry describing actual agent services and their security/risk contracts."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.services: dict[str, ServiceConfig] = {
             "open_interpreter": ServiceConfig(
                 name="open_interpreter",
                 port=settings.openinterpreter_port,
                 workspace=str(TEMP),
                 capabilities=[
-                    "terminal",
-                    "cmd",
-                    "powershell",
-                    "bash",
-                    "os",
-                    "folder",
-                    "dir",
-                    "file_system",
-                    "python_exec",
-                    "افتح",
-                    "شغل",
-                    "احذف",
-                    "انسخ",
+                    "workspace_files",
+                    "data_analysis",
+                    "sandboxed_python",
                 ],
-                description="OS Command Line & Terminal Execution Engine",
+                description=(
+                    "Isolated Workspace Execution & Data Analysis Engine "
+                    "(unrestricted host shell disabled by default; workspace-jailed subprocesses)"
+                ),
+                risk_level="high",
+                requires_approval_for_write=True,
+                supports_cancellation=True,
                 enabled=True,
             ),
             "browser_use": ServiceConfig(
@@ -56,16 +56,16 @@ class ServiceRegistry:
                 port=settings.browser_use_port,
                 workspace=str(DOWNLOADS),
                 capabilities=[
-                    "browser",
-                    "web",
-                    "scrape",
-                    "github",
-                    "google",
-                    "linkedin",
-                    "youtube",
-                    "chrome",
+                    "web_browsing",
+                    "url_extraction",
                 ],
-                description="Web Browser Automation Engine",
+                description=(
+                    "SSRF-Hardened Web Browser Automation Engine "
+                    "(blocks localhost, private IPs, cloud metadata, and non-HTTP schemes)"
+                ),
+                risk_level="medium",
+                requires_approval_for_write=False,
+                supports_cancellation=True,
                 enabled=True,
             ),
             "openhands": ServiceConfig(
@@ -73,18 +73,17 @@ class ServiceRegistry:
                 port=settings.openhands_port,
                 workspace=str(PROJECTS),
                 capabilities=[
-                    "code",
-                    "coding",
+                    "code_editing",
                     "software_engineering",
-                    "react",
-                    "flutter",
-                    "django",
-                    "fastapi",
-                    "debug",
-                    "repository",
-                    "build_app",
+                    "refactoring",
                 ],
-                description="OpenHands Software Engineering Agent",
+                description=(
+                    "Workspace-Jailed Software Engineering Agent "
+                    "(FileEditorTool scoped to workspace; TerminalTool gated behind sandbox approval)"
+                ),
+                risk_level="medium",
+                requires_approval_for_write=False,
+                supports_cancellation=True,
                 enabled=True,
             ),
             "crewai": ServiceConfig(
@@ -92,13 +91,17 @@ class ServiceRegistry:
                 port=settings.crewai_port,
                 workspace=str(PROJECTS),
                 capabilities=[
-                    "agent",
-                    "workflow",
-                    "crew",
-                    "team",
-                    "multi_agent",
+                    "multi_agent_collaboration",
+                    "structured_review",
+                    "research_synthesis",
                 ],
-                description="CrewAI Multi-Agent Workflow Engine",
+                description=(
+                    "Multi-Role Collaborative Pipeline "
+                    "(Researcher -> Analyst/Planner -> Independent Reviewer exchanging structured artifacts)"
+                ),
+                risk_level="low",
+                requires_approval_for_write=False,
+                supports_cancellation=True,
                 enabled=True,
             ),
             "autogpt": ServiceConfig(
@@ -106,12 +109,17 @@ class ServiceRegistry:
                 port=settings.autogpt_port,
                 workspace=str(PROJECTS),
                 capabilities=[
-                    "autonomous",
-                    "planning",
                     "research",
-                    "goal",
+                    "bounded_goal_execution",
+                    "planning",
                 ],
-                description="AutoGPT Autonomous Task Engine",
+                description=(
+                    "Bounded Goal-Execution & Research Loop (AutoGPT-compatible endpoint; "
+                    "structured plan -> bounded steps -> verification -> stop condition)"
+                ),
+                risk_level="low",
+                requires_approval_for_write=False,
+                supports_cancellation=True,
                 enabled=True,
             ),
         }
@@ -128,18 +136,6 @@ class ServiceRegistry:
 
     def list_services(self) -> list[str]:
         return [name for name, s in self.services.items() if s.enabled]
-
-    def match_capabilities(self, prompt: str) -> list[str]:
-        text = prompt.lower()
-        matched = []
-        for service_name, config in self.services.items():
-            if not config.enabled:
-                continue
-            for cap in config.capabilities:
-                if cap.lower() in text:
-                    matched.append(service_name)
-                    break
-        return matched
 
 
 service_registry = ServiceRegistry()

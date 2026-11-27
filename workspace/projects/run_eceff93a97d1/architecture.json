@@ -1,0 +1,14 @@
+{
+  "modules": {
+    "backend": "projects/run_eceff93a97d1/app/task_app.py",
+    "frontend": "projects/run_eceff93a97d1/frontend/index.html",
+    "tests": "projects/run_eceff93a97d1/tests/test_task_app.py"
+  },
+  "database": "SQLite (users, auth_tokens, tasks tables with foreign keys & parameterized SQL)",
+  "security_controls": [
+    "PBKDF2-HMAC-SHA256 salted password hashing (never plaintext)",
+    "Constant-time token lookup & owner_id enforcement on every CRUD operation",
+    "Strict parameterized SQL queries (zero f-string SQL interpolation)"
+  ],
+  "prd_loaded": true
+}

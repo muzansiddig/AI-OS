@@ -1,11 +1,36 @@
+# Virtual environments & caches
 .venv/
 venv/
 node_modules/
 __pycache__/
-.env
+.pytest_cache/
+.mypy_cache/
 *.pyc
+*.pyo
+
+# Secrets & local environment files (NEVER commit secrets!)
+.env
+.env.*
+!.env.example
+.ephemeral_key
+runtime_data/
+
+# Local databases, logs & runtime artifacts
+*.db
+*.db-wal
+*.db-shm
 *.log
 *.bak
+aios_pids.json
+terminal_logs/
+workspace/data/
+workspace/logs/
+workspace/owners/
+workspace/temp/
+workspace/downloads/
+workspace/uploads/
+workspace/outputs/
+
+# Local scratch notes
 .todo.json
 todo.md
-terminal_logs/

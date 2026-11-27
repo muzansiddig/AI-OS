@@ -1,0 +1,24 @@
+{
+  "prd_loaded": true,
+  "data_entities": [
+    "users",
+    "tokens",
+    "tasks"
+  ],
+  "task_fields": [
+    "id",
+    "owner_id",
+    "title",
+    "description",
+    "status",
+    "priority",
+    "due_date"
+  ],
+  "edge_cases": [
+    "Duplicate username registration returns 409 Conflict",
+    "Invalid/revoked/tampered Bearer token returns 401 Unauthorized",
+    "Cross-user task access returns 404 Not Found (zero data leak)",
+    "Blank task title or invalid status returns 422 Validation Error"
+  ],
+  "llm_decision": ""
+}

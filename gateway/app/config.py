@@ -1,33 +1,130 @@
+"""Centralized configuration for the AI-OS Gateway."""
+
+from __future__ import annotations
+
 import os
+import secrets
 from pathlib import Path
+
 from dotenv import load_dotenv
 
-# Load root .env if present
-root_dir = Path(__file__).resolve().parents[2]
-env_path = root_dir / ".env"
-if env_path.exists():
-    load_dotenv(dotenv_path=env_path)
+ROOT_DIR = Path(__file__).resolve().parents[2]
+ENV_PATH = ROOT_DIR / ".env"
+if ENV_PATH.exists():
+    load_dotenv(dotenv_path=ENV_PATH)
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int, minimum: int = 1, maximum: int | None = None) -> int:
+    raw = os.getenv(name)
+    try:
+        value = int(raw) if raw is not None else default
+    except ValueError:
+        value = default
+    if value < minimum:
+        value = minimum
+    if maximum is not None and value > maximum:
+        value = maximum
+    return value
+
+
+def _env_float(name: str, default: float, minimum: float = 0.1) -> float:
+    raw = os.getenv(name)
+    try:
+        value = float(raw) if raw is not None else default
+    except ValueError:
+        value = default
+    return max(minimum, value)
 
 
 class GatewaySettings:
+    """Validated runtime configuration for the AI-OS Gateway."""
 
-    def __init__(self):
-        self.ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+    def __init__(self) -> None:
+        self.reload()
 
-        base_model = os.getenv("OLLAMA_MODEL", os.getenv("DEFAULT_MODEL", "qwen3:8b"))
+    def reload(self) -> None:
+        self.ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+
+        base_model = os.getenv("OLLAMA_MODEL", os.getenv("DEFAULT_MODEL", "qwen3:8b")).strip()
         if not base_model.startswith("ollama/"):
             self.default_model: str = f"ollama/{base_model}"
         else:
             self.default_model: str = base_model
 
-        self.gateway_port: int = int(os.getenv("GATEWAY_PORT", 8000))
-        self.openinterpreter_port: int = int(os.getenv("OPENINTERPRETER_PORT", 8101))
-        self.browser_use_port: int = int(os.getenv("BROWSER_USE_PORT", 8102))
-        self.openhands_port: int = int(os.getenv("OPENHANDS_PORT", 8103))
-        self.crewai_port: int = int(os.getenv("CREWAI_PORT", 8104))
-        self.autogpt_port: int = int(os.getenv("AUTOGPT_PORT", 8105))
+        # Tiered local models for constrained 16 GB RAM / 2 GB VRAM workstations
+        fast_raw = os.getenv("AI_OS_FAST_MODEL", base_model).strip()
+        self.fast_model: str = fast_raw if fast_raw.startswith("ollama/") else f"ollama/{fast_raw}"
+        reasoning_raw = os.getenv("AI_OS_REASONING_MODEL", base_model).strip()
+        self.reasoning_model: str = (
+            reasoning_raw if reasoning_raw.startswith("ollama/") else f"ollama/{reasoning_raw}"
+        )
 
-        self.default_http_timeout: float = float(os.getenv("DEFAULT_HTTP_TIMEOUT", 180.0))
+        self.gateway_host: str = os.getenv("GATEWAY_HOST", "127.0.0.1")
+        self.gateway_port: int = _env_int("GATEWAY_PORT", 8000, minimum=1, maximum=65535)
+        self.openinterpreter_port: int = _env_int("OPENINTERPRETER_PORT", 8101, minimum=1, maximum=65535)
+        self.browser_use_port: int = _env_int("BROWSER_USE_PORT", 8102, minimum=1, maximum=65535)
+        self.openhands_port: int = _env_int("OPENHANDS_PORT", 8103, minimum=1, maximum=65535)
+        self.crewai_port: int = _env_int("CREWAI_PORT", 8104, minimum=1, maximum=65535)
+        self.autogpt_port: int = _env_int("AUTOGPT_PORT", 8105, minimum=1, maximum=65535)
+
+        self.default_http_timeout: float = _env_float("DEFAULT_HTTP_TIMEOUT", 120.0, minimum=1.0)
+        self.health_check_timeout: float = _env_float("HEALTH_CHECK_TIMEOUT", 3.0, minimum=0.5)
+        self.ollama_timeout: float = _env_float("OLLAMA_TIMEOUT", 60.0, minimum=1.0)
+
+        # Security & authentication (never hardcoded)
+        self.api_key: str | None = os.getenv("AI_OS_API_KEY") or None
+        self.api_keys_raw: str | None = os.getenv("AI_OS_API_KEYS") or None
+        self.internal_service_token: str = (
+            os.getenv("AI_OS_INTERNAL_TOKEN") or secrets.token_urlsafe(32)
+        )
+        self.require_auth: bool = _env_bool("AI_OS_REQUIRE_AUTH", default=True)
+        self.max_request_body_bytes: int = _env_int(
+            "AI_OS_MAX_REQUEST_BYTES", 1_048_576, minimum=1024, maximum=10_485_760
+        )
+        self.rate_limit_rpm: int = _env_int("AI_OS_RATE_LIMIT_RPM", 60, minimum=1, maximum=10_000)
+
+        # Execution security
+        self.sandbox_mode: str = os.getenv("AI_OS_SANDBOX_MODE", "restricted").strip().lower()
+        self.allow_unrestricted_execution: bool = _env_bool(
+            "AI_OS_ALLOW_UNRESTRICTED_EXECUTION", default=False
+        )
+
+        # Internal runtime data directory kept strictly OUTSIDE user workspace/ (P0.2)
+        self.runtime_data_dir: Path = Path(
+            os.getenv("AI_OS_RUNTIME_DATA_DIR", str(ROOT_DIR / "runtime_data"))
+        ).resolve()
+
+        # Memory & persistence (default DB relocated outside workspace/ so workspace tools cannot read it)
+        default_db = self.runtime_data_dir / "ai_os.db"
+        self.db_path: Path = Path(os.getenv("AI_OS_DB_PATH", str(default_db))).resolve()
+        self.persistent_memory_enabled: bool = _env_bool(
+            "AI_OS_PERSISTENT_MEMORY_ENABLED", default=False
+        )
+        self.memory_ttl_seconds: int = _env_int(
+            "AI_OS_MEMORY_TTL_SECONDS", 7 * 24 * 3600, minimum=60
+        )
+        self.max_session_messages: int = _env_int("AI_OS_MAX_SESSION_MESSAGES", 40, minimum=4, maximum=500)
+        self.max_context_chars: int = _env_int("AI_OS_MAX_CONTEXT_CHARS", 12_000, minimum=512, maximum=100_000)
+
+        # Local resource efficiency (tuned for 16 GB RAM / 2 GB VRAM)
+        self.max_inference_concurrency: int = _env_int(
+            "AI_OS_MAX_INFERENCE_CONCURRENCY", 1, minimum=1, maximum=8
+        )
+        self.max_agent_concurrency: int = _env_int(
+            "AI_OS_MAX_AGENT_CONCURRENCY", 1, minimum=1, maximum=8
+        )
+        self.max_output_tokens: int = _env_int("AI_OS_MAX_OUTPUT_TOKENS", 1024, minimum=64, maximum=8192)
+        self.max_plan_steps: int = _env_int("AI_OS_MAX_PLAN_STEPS", 8, minimum=1, maximum=20)
+        self.max_task_timeout_seconds: float = _env_float(
+            "AI_OS_MAX_TASK_TIMEOUT", 300.0, minimum=5.0
+        )
 
     def get_service_model(self, service_name: str) -> str:
         env_key = f"{service_name.upper().replace('-', '_')}_MODEL"
@@ -37,6 +134,10 @@ class GatewaySettings:
                 return f"ollama/{service_model}"
             return service_model
         return self.default_model
+
+    @property
+    def raw_ollama_model(self) -> str:
+        return self.default_model.removeprefix("ollama/")
 
 
 settings = GatewaySettings()

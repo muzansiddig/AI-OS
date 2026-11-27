@@ -1,28 +1,19 @@
+"""Configuration for the isolated Open Interpreter service (no global interpreter mutation)."""
+
+from __future__ import annotations
+
 import os
 from pathlib import Path
 from dotenv import load_dotenv
-from interpreter import interpreter
 
-# Load root .env
-env_path = Path(__file__).resolve().parents[3] / ".env"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+env_path = REPO_ROOT / ".env"
 if env_path.exists():
     load_dotenv(dotenv_path=env_path)
 
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-MODEL_NAME = os.getenv("OPENINTERPRETER_MODEL", os.getenv("DEFAULT_MODEL", "ollama/qwen3:8b"))
-
-# Extract raw model name for Ollama if prefix exists
-raw_model = MODEL_NAME.replace("ollama/", "")
-
-interpreter.offline = True
-interpreter.auto_run = True
-interpreter.debug_mode = False
-
-# Set parameters directly on interpreter.llm
-interpreter.llm.model = f"ollama/{raw_model}"
-interpreter.llm.api_base = OLLAMA_BASE_URL.rstrip('/')
-interpreter.llm.supports_functions = False
-interpreter.llm.context_window = 4096
-interpreter.llm.max_tokens = 2048
-
-os.environ["OLLAMA_HOST"] = OLLAMA_BASE_URL
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+MODEL_NAME = os.getenv("OPENINTERPRETER_MODEL", os.getenv("OLLAMA_MODEL", "ollama/qwen3:8b"))
+SERVICE_PORT = int(os.getenv("OPENINTERPRETER_PORT", 8101))
+DEFAULT_WORKSPACE = (REPO_ROOT / "workspace" / "temp").resolve()
+MAX_CONCURRENCY = max(1, int(os.getenv("OPENINTERPRETER_MAX_CONCURRENCY", 1)))
+SANDBOX_MODE = os.getenv("AI_OS_SANDBOX_MODE", "restricted").strip().lower()

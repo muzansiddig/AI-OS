@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI-OS V2 — Local Operations Dashboard</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>AI-OS V2</h1>
+        <span class="badge badge-neutral" id="sandboxBadge">Checking sandbox...</span>
+        <span class="badge badge-neutral" id="rssBadge">RAM: --</span>
+        <button id="killSwitchBtn" class="btn btn-sm btn-danger" title="Emergency Execution Kill Switch">Kill Switch: OFF</button>
+      </div>
+      <div class="auth-bar">
+        <input type="password" id="apiKeyInput" placeholder="Bearer / API Key (AI_OS_API_KEY)" autocomplete="off" />
+        <button id="connectBtn" class="btn btn-primary">Connect</button>
+        <span class="auth-status" id="authStatus">Disconnected</span>
+      </div>
+    </header>
+
+    <div class="workspace-grid">
+      <aside class="sidebar">
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Sessions</h2>
+            <button id="newSessionBtn" class="btn btn-sm">+ New</button>
+          </div>
+          <ul id="sessionList" class="item-list"></ul>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Agents &amp; Breakers</h2>
+            <button id="refreshAgentsBtn" class="btn btn-sm">Refresh</button>
+          </div>
+          <ul id="agentList" class="item-list"></ul>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h2>Memory Search</h2>
+            <button id="clearMemoryBtn" class="btn btn-sm btn-danger">Clear</button>
+          </div>
+          <div class="inline-form">
+            <input type="text" id="memorySearchInput" placeholder="Search project/pref memory..." />
+            <button id="memorySearchBtn" class="btn btn-sm">Go</button>
+          </div>
+          <div id="memoryInfo" class="muted-note">Connect to inspect session &amp; long-term memory.</div>
+          <ul id="memoryList" class="item-list"></ul>
+        </section>
+      </aside>
+
+      <main class="chat-pane">
+        <div class="chat-header">
+          <div>
+            <h2 id="activeSessionTitle">No active session</h2>
+            <span class="muted-note" id="activeSessionId"></span>
+          </div>
+          <div class="chat-controls">
+            <label class="checkbox-label">
+              <input type="checkbox" id="persistentMemToggle" />
+              Use opt-in memory
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="asyncJobToggle" />
+              Run as Async Job
+            </label>
+          </div>
+        </div>
+
+        <div id="messageFeed" class="message-feed">
+          <div class="empty-state">
+            Enter your local API key above and submit a prompt in English or Arabic.
+            Toggle "Run as Async Job" for long-running background execution with retries &amp; DLQ.
+          </div>
+        </div>
+
+        <form id="chatForm" class="chat-composer">
+          <textarea id="promptInput" rows="2" placeholder="Ask a question, request code, research a topic, or describe a multi-step task..." required></textarea>
+          <button type="submit" id="sendBtn" class="btn btn-primary">Send</button>
+        </form>
+      </main>
+
+      <aside class="inspector">
+        <nav class="tab-bar" id="inspectorTabs">
+          <button class="tab-btn active" data-tab="tasks">Tasks</button>
+          <button class="tab-btn" data-tab="agency">Agency</button>
+          <button class="tab-btn" data-tab="decisions">Decisions</button>
+          <button class="tab-btn" data-tab="jobs">Jobs</button>
+          <button class="tab-btn" data-tab="workspace">Workspace</button>
+          <button class="tab-btn" data-tab="logs">Logs</button>
+          <button class="tab-btn" data-tab="config">Config</button>
+        </nav>
+
+        <section class="tab-panel active" id="tab-tasks">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Tasks &amp; Approvals</h2>
+              <button id="refreshTasksBtn" class="btn btn-sm">Refresh</button>
+            </div>
+            <div id="taskList" class="task-list"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Artifacts</h2>
+              <button id="refreshArtifactsBtn" class="btn btn-sm">Refresh</button>
+            </div>
+            <ul id="artifactList" class="item-list"></ul>
+          </div>
+        </section>
+
+        <section class="tab-panel" id="tab-agency">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Multi-Agent Agency Studio</h2>
+              <button id="refreshAgencyBtn" class="btn btn-sm">Refresh</button>
+            </div>
+            <div class="inline-form">
+              <select id="agencyTypeSelect" class="btn btn-sm">
+                <option value="auto">Auto-Detect</option>
+                <option value="research">Research Agency</option>
+                <option value="software_engineering">Software Engineering</option>
+                <option value="data_analysis">Data Analysis</option>
+              </select>
+              <button id="runAgencyBtn" class="btn btn-sm btn-primary">Launch</button>
+            </div>
+            <input type="text" id="agencyObjectiveInput" placeholder="Enter multi-agent objective..." style="width:100%;margin-bottom:8px;background:var(--bg);border:1px solid var(--border);color:var(--text);padding:6px;border-radius:6px;font-size:12px;" />
+            <div id="agencyRunsList" class="task-list"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2>14 Specialist Agents</h2>
+            </div>
+            <ul id="specialistList" class="item-list"></ul>
+          </div>
+        </section>
+
+        <section class="tab-panel" id="tab-decisions">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Decision Intelligence Audit</h2>
+              <button id="refreshDecisionsBtn" class="btn btn-sm">Refresh</button>
+            </div>
+            <div id="decisionsList" class="task-list"></div>
+          </div>
+        </section>
+
+        <section class="tab-panel" id="tab-jobs">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Async Job Monitor</h2>
+              <button id="refreshJobsBtn" class="btn btn-sm">Refresh</button>
+            </div>
+            <div id="jobList" class="task-list"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Dead-Letter Queue (DLQ)</h2>
+            </div>
+            <div id="dlqList" class="task-list"></div>
+          </div>
+        </section>
+
+        <section class="tab-panel" id="tab-workspace">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Workspace Browser</h2>
+              <button id="refreshWorkspaceBtn" class="btn btn-sm">Root</button>
+            </div>
+            <div id="workspacePath" class="muted-note">workspace/</div>
+            <ul id="workspaceList" class="item-list"></ul>
+            <pre id="workspacePreview" class="code-preview"></pre>
+          </div>
+        </section>
+
+        <section class="tab-panel" id="tab-logs">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Live Metrics</h2>
+              <button id="refreshMetricsBtn" class="btn btn-sm">Refresh</button>
+            </div>
+            <pre id="metricsBox" class="code-preview">Connect to view live metrics.</pre>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Audit &amp; Execution Logs</h2>
+            </div>
+            <ul id="auditList" class="item-list"></ul>
+          </div>
+        </section>
+
+        <section class="tab-panel" id="tab-config">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Safe Runtime Config</h2>
+              <button id="refreshConfigBtn" class="btn btn-sm">Refresh</button>
+            </div>
+            <pre id="configBox" class="code-preview">Connect to inspect configuration.</pre>
+          </div>
+        </section>
+      </aside>
+    </div>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

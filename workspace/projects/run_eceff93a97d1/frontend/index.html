@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TaskFlow — Local Task Management App</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div>
+        <h1>TaskFlow</h1>
+        <p class="subtitle">Authenticated Local Task Manager</p>
+      </div>
+      <div id="userControls" class="user-controls hidden">
+        <span id="currentUserBadge" class="badge"></span>
+        <button id="logoutBtn" class="btn btn-secondary">Logout</button>
+      </div>
+    </header>
+
+    <div id="alertBanner" class="alert hidden" role="alert"></div>
+    <div id="loadingBar" class="loading hidden">Loading...</div>
+
+    <!-- Auth View -->
+    <section id="authSection" class="card auth-card">
+      <div class="tabs">
+        <button id="loginTabBtn" class="tab active" type="button">Login</button>
+        <button id="registerTabBtn" class="tab" type="button">Register</button>
+      </div>
+      <form id="authForm" class="stack">
+        <label>
+          <span>Username (3-32 chars)</span>
+          <input id="authUsername" type="text" minlength="3" maxlength="32" required autocomplete="username" />
+        </label>
+        <label>
+          <span>Password (min 8 chars)</span>
+          <input id="authPassword" type="password" minlength="8" maxlength="128" required autocomplete="current-password" />
+        </label>
+        <button id="authSubmitBtn" class="btn btn-primary" type="submit">Login</button>
+      </form>
+    </section>
+
+    <!-- Main Dashboard View -->
+    <main id="dashboardSection" class="hidden">
+      <section class="kpi-grid">
+        <div class="kpi-card"><span class="kpi-label">Total</span><strong id="kpiTotal">0</strong></div>
+        <div class="kpi-card"><span class="kpi-label">To Do</span><strong id="kpiTodo">0</strong></div>
+        <div class="kpi-card"><span class="kpi-label">In Progress</span><strong id="kpiInProgress">0</strong></div>
+        <div class="kpi-card"><span class="kpi-label">Done</span><strong id="kpiDone">0</strong></div>
+      </section>
+
+      <section class="card">
+        <h2>Create Task</h2>
+        <form id="createTaskForm" class="task-form-grid">
+          <input id="taskTitle" type="text" placeholder="Task title..." maxlength="200" required />
+          <select id="taskPriority">
+            <option value="low">Low Priority</option>
+            <option value="medium" selected>Medium Priority</option>
+            <option value="high">High Priority</option>
+          </select>
+          <input id="taskDueDate" type="date" />
+          <textarea id="taskDescription" rows="2" placeholder="Description (optional)" maxlength="2000"></textarea>
+          <button class="btn btn-primary" type="submit">Add Task</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="toolbar">
+          <h2>Your Tasks</h2>
+          <div class="filters">
+            <input id="filterSearch" type="search" placeholder="Search tasks..." />
+            <select id="filterStatus">
+              <option value="">All Statuses</option>
+              <option value="todo">To Do</option>
+              <option value="in_progress">In Progress</option>
+              <option value="done">Done</option>
+            </select>
+            <select id="filterPriority">
+              <option value="">All Priorities</option>
+              <option value="high">High</option>
+              <option value="medium">Medium</option>
+              <option value="low">Low</option>
+            </select>
+            <button id="refreshBtn" class="btn btn-secondary" type="button">Refresh</button>
+          </div>
+        </div>
+        <div id="emptyState" class="empty-state hidden">No tasks match your filters. Create one above to get started.</div>
+        <ul id="taskList" class="task-list"></ul>
+      </section>
+    </main>
+
+    <!-- Edit Modal -->
+    <div id="editModal" class="modal hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <h3>Edit Task</h3>
+        <form id="editTaskForm" class="stack">
+          <input type="hidden" id="editTaskId" />
+          <label><span>Title</span><input id="editTitle" type="text" maxlength="200" required /></label>
+          <label><span>Description</span><textarea id="editDescription" rows="3" maxlength="2000"></textarea></label>
+          <div class="row-2">
+            <label>
+              <span>Status</span>
+              <select id="editStatus">
+                <option value="todo">To Do</option>
+                <option value="in_progress">In Progress</option>
+                <option value="done">Done</option>
+              </select>
+            </label>
+            <label>
+              <span>Priority</span>
+              <select id="editPriority">
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+              </select>
+            </label>
+          </div>
+          <label><span>Due Date</span><input id="editDueDate" type="date" /></label>
+          <div class="modal-actions">
+            <button id="cancelEditBtn" class="btn btn-secondary" type="button">Cancel</button>
+            <button class="btn btn-primary" type="submit">Save Changes</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
