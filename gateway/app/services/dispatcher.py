@@ -12,7 +12,7 @@ from app.config import settings
 from app.observability.circuit_breaker import CircuitBreakerRegistry, CircuitState, circuit_breakers
 from app.observability.metrics import metrics, new_span_id, new_trace_id
 from app.services.client import client
-from app.services.registry import service_registry
+from app.services.registry import ServiceRegistry, service_registry
 from app.storage.database import Database, db as default_db
 
 # Safe read/reasoning fallback pairings (NEVER falls back into higher-risk execution agents)
@@ -64,10 +64,12 @@ class Dispatcher:
         max_per_service: int | None = None,
         breakers: CircuitBreakerRegistry | None = None,
         database: Database | None = None,
+        registry: ServiceRegistry | None = None,
     ) -> None:
         self.limiter = ConcurrencyLimiter(max_per_service=max_per_service)
         self.breakers = breakers or circuit_breakers
         self._db = database or default_db
+        self._registry = registry or service_registry
 
     def get_service(self, name: str) -> dict[str, Any] | None:
         config = service_registry.get_service(name)
@@ -118,12 +120,17 @@ class Dispatcher:
         timeout: float | None = None,
         request_id: str | None = None,
         *,
-        owner_id: str = "local_user",
+        owner_id: str | None = None,
         task_id: str | None = None,
         job_id: str | None = None,
         trace_id: str | None = None,
         allow_fallback: bool = True,
     ) -> dict[str, Any]:
+        effective_owner = (
+            (owner_id or "").strip()
+            or str(payload.get("owner_id") or "").strip()
+            or "system_internal"
+        )
         selected, used_fallback = self.select_service_with_fallback(
             service_name, allow_fallback=allow_fallback
         )
@@ -172,12 +179,27 @@ class Dispatcher:
                 self.breakers.record_success(selected)
             else:
                 self.breakers.record_failure(selected, str(res.get("error") or res.get("message") or "failed"))
-            metrics.record_service_call(selected, ok, dur_ms)
+            err_cls = None if ok else str(res.get("error") or f"http_{res.get('status_code') or 'unknown'}")
+            metrics.record_service_call(selected, ok, dur_ms, error_class=err_cls)
+            metrics.record_span(
+                name=f"dispatch.{selected}",
+                trace_id=tr_id,
+                span_id=span_id,
+                duration_ms=dur_ms,
+                status="ok" if ok else "error",
+                attributes={"service": selected, "owner_id": effective_owner, "status_code": res.get("status_code")},
+            )
+            self._registry.update_health(
+                selected,
+                healthy=ok,
+                latency_ms=dur_ms,
+                error=err_cls,
+            )
             self._db.record_agent_execution(
                 execution_id=f"exec_{uuid.uuid4().hex[:14]}",
                 trace_id=tr_id,
                 span_id=span_id,
-                owner_id=owner_id,
+                owner_id=effective_owner,
                 task_id=task_id,
                 job_id=job_id,
                 service_name=selected,

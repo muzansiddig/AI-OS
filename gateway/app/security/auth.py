@@ -157,19 +157,50 @@ class AuthManager:
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe per-key sliding-window rate limiter."""
+    """Thread-safe per-key sliding-window rate limiter with idle-bucket eviction (bounded RAM)."""
 
-    def __init__(self, max_requests: int = 60, window_seconds: float = 60.0) -> None:
+    def __init__(self, max_requests: int = 60, window_seconds: float = 60.0, max_keys: int = 4096) -> None:
         self.max_requests = max(1, max_requests)
         self.window_seconds = max(1.0, window_seconds)
+        self.max_keys = max(16, int(max_keys))
         self._lock = threading.Lock()
         self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self._last_evict: float = 0.0
+
+    def evict_expired(self, now: float | None = None) -> int:
+        """Remove empty/expired rate-limit buckets so idle client keys cannot grow memory unboundedly."""
+        ts = now if now is not None else time.monotonic()
+        cutoff = ts - self.window_seconds
+        removed = 0
+        with self._lock:
+            for k in list(self._buckets.keys()):
+                bucket = self._buckets[k]
+                while bucket and bucket[0] <= cutoff:
+                    bucket.popleft()
+                if not bucket:
+                    del self._buckets[k]
+                    removed += 1
+            self._last_evict = ts
+        return removed
 
     def check(self, key: str, now: float | None = None) -> tuple[bool, float]:
         """Return (allowed, retry_after_seconds)."""
         ts = now if now is not None else time.monotonic()
         cutoff = ts - self.window_seconds
         with self._lock:
+            if (ts - self._last_evict) >= self.window_seconds or len(self._buckets) >= self.max_keys:
+                for k in list(self._buckets.keys()):
+                    b = self._buckets[k]
+                    while b and b[0] <= cutoff:
+                        b.popleft()
+                    if not b:
+                        del self._buckets[k]
+                # Hard safety cap if thousands of unique keys arrive inside a single window
+                if len(self._buckets) >= self.max_keys and key not in self._buckets:
+                    oldest_key = min(self._buckets.keys(), key=lambda k: self._buckets[k][-1] if self._buckets[k] else 0.0)
+                    del self._buckets[oldest_key]
+                self._last_evict = ts
+
             bucket = self._buckets[key]
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
@@ -179,9 +210,14 @@ class SlidingWindowRateLimiter:
             bucket.append(ts)
             return True, 0.0
 
+    def tracked_keys(self) -> int:
+        with self._lock:
+            return len(self._buckets)
+
     def reset(self) -> None:
         with self._lock:
             self._buckets.clear()
+            self._last_evict = 0.0
 
 
 auth_manager = AuthManager()

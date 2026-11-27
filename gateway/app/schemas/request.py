@@ -28,6 +28,8 @@ class JobCreateRequest(BaseModel):
     context: dict[str, Any] = Field(default_factory=dict)
     max_attempts: int = Field(default=3, ge=1, le=5)
     idempotency_key: str | None = Field(default=None, max_length=128)
+    idempotent: bool = Field(default=True)
+    use_persistent_memory: bool = Field(default=False)
 
     @field_validator("prompt")
     @classmethod

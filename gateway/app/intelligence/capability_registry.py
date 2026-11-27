@@ -10,6 +10,7 @@ from app.agency.specialists import SPECIALIST_PROFILES
 from app.observability.circuit_breaker import circuit_breakers
 from app.orchestration.tool_executor import TOOL_SCHEMAS
 from app.services.registry import service_registry
+from app.skills.registry import skill_registry
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,23 @@ class CapabilityRegistry:
                     timeout_seconds=120.0,
                     health_status=svc_health,
                     metadata={"port": svc.port, "circuit_state": cb_state, "supports_cancellation": svc.supports_cancellation},
+                )
+            )
+
+        for sk in skill_registry.list_skills(active_only=True):
+            items.append(
+                CapabilityDescriptor(
+                    entity_id=f"skill:{sk['name']}",
+                    entity_type="skill",
+                    name=sk["name"],
+                    description=sk["description"],
+                    capabilities=tuple(sk["capabilities"]),
+                    risk_level=sk["risk_level"],
+                    required_permissions=tuple(sk["required_permissions"]),
+                    timeout_seconds=120.0,
+                    health_status="available",
+                    version=sk["version"],
+                    metadata={"origin": sk["origin"], "verified": sk["verified"]},
                 )
             )
 

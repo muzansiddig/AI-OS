@@ -41,6 +41,8 @@ class ChatResponse(BaseModel):
     confidence: float
     risk_level: str = "low"
     requires_approval: bool = False
+    approval_id: str | None = None
+    approval_expires_at: float | None = None
     plan: list[str] = Field(default_factory=list)
     steps: list[StepSummary] = Field(default_factory=list)
     results: dict[str, ServiceResult] = Field(default_factory=dict)

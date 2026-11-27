@@ -8,6 +8,7 @@ import uuid
 from typing import Any
 
 from app.config import settings
+from app.memory.sanitizer import contains_policy_override, sanitize_memory_text
 from app.storage.database import Database, db as default_db
 
 
@@ -214,15 +215,17 @@ class MemoryManager:
             return True
 
     def clear_owner_memory(self, owner_id: str) -> dict[str, int]:
-        """Safely delete all sessions and persistent memory belonging ONLY to `owner_id`."""
-        with self._db.connection() as conn:
+        """Safely delete all sessions, user memory, and scoped memory belonging ONLY to `owner_id`."""
+        with self._db.write_transaction() as conn:
             c1 = conn.execute("DELETE FROM session_messages WHERE owner_id = ?", (owner_id,))
             c2 = conn.execute("DELETE FROM sessions WHERE owner_id = ?", (owner_id,))
             c3 = conn.execute("DELETE FROM user_memory WHERE owner_id = ?", (owner_id,))
+            c4 = conn.execute("DELETE FROM scoped_memory WHERE owner_id = ?", (owner_id,))
             return {
                 "messages_deleted": c1.rowcount,
                 "sessions_deleted": c2.rowcount,
                 "user_memory_deleted": c3.rowcount,
+                "scoped_memory_deleted": c4.rowcount,
             }
 
     # --- Opt-in Persistent User Memory (untrusted data only) ---
@@ -239,15 +242,24 @@ class MemoryManager:
         if not (self.persistent_memory_enabled or force_enable):
             raise RuntimeError("Persistent user memory is disabled by configuration.")
         clean_key = key.strip()[:100]
-        clean_value = value.strip()[:2000]
+        raw_value = value.strip()[:2000]
         if not clean_key:
             raise ValueError("Memory key cannot be empty.")
+        if contains_policy_override(raw_value):
+            self._db.record_audit(
+                event_type="memory_policy_override_rejected",
+                outcome="rejected",
+                owner_id=owner_id,
+                resource=f"user_memory/{clean_key}",
+            )
+            raise ValueError("Memory value rejected: contains policy-override directives.")
 
+        clean_value, redacted_kinds = sanitize_memory_text(raw_value)
         now = time.time()
         ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds
         expires_at = now + ttl if ttl and ttl > 0 else None
 
-        with self._db.connection() as conn:
+        with self._db.write_transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO user_memory (owner_id, memory_key, memory_value, source, trusted, created_at, expires_at)
@@ -261,12 +273,21 @@ class MemoryManager:
                 """,
                 (owner_id, clean_key, clean_value, source, now, expires_at),
             )
+        if redacted_kinds:
+            self._db.record_audit(
+                event_type="memory_secret_redacted",
+                outcome="redacted",
+                owner_id=owner_id,
+                resource=f"user_memory/{clean_key}",
+                details={"redacted_kinds": redacted_kinds},
+            )
         return {
             "owner_id": owner_id,
             "key": clean_key,
             "value": clean_value,
             "trusted": False,
             "expires_at": expires_at,
+            "secrets_redacted": redacted_kinds,
         }
 
     def get_user_memory(self, owner_id: str, now: float | None = None) -> list[dict[str, Any]]:

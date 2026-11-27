@@ -1,4 +1,4 @@
-"""Lightweight local-first SQLite storage with WAL mode, versioned migrations (v1-v5), bounded pooling, SAVEPOINT nesting, and backup support."""
+"""Lightweight local-first SQLite storage with WAL mode, versioned migrations (v1-v7), FTS5 indexing, bounded pooling, atomic BEGIN IMMEDIATE writes, SAVEPOINT nesting, and backup support."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any, Iterator
 
 from app.config import settings
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 
 _MIGRATION_V1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -243,9 +243,88 @@ CREATE TABLE IF NOT EXISTS system_state (
 );
 """
 
+_MIGRATION_V6 = """
+-- Batch 1 (AUD-002, AUD-003, AUD-006): Job leases, action-bound expiring approvals, durable event stream
+ALTER TABLE jobs ADD COLUMN worker_id TEXT;
+ALTER TABLE jobs ADD COLUMN lease_expires_at REAL;
+CREATE INDEX IF NOT EXISTS idx_jobs_lease ON jobs(state, lease_expires_at);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    action_name TEXT NOT NULL,
+    capability TEXT NOT NULL DEFAULT '',
+    params_hash TEXT NOT NULL,
+    plan_json TEXT NOT NULL DEFAULT '{}',
+    risk_level TEXT NOT NULL DEFAULT 'high',
+    status TEXT NOT NULL DEFAULT 'pending',
+    reason TEXT NOT NULL DEFAULT '',
+    expires_at REAL NOT NULL,
+    decided_at REAL,
+    decided_by TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_task ON approvals(task_id, status);
+CREATE INDEX IF NOT EXISTS idx_approvals_owner ON approvals(owner_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_approvals_expires ON approvals(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS execution_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    stream_id TEXT NOT NULL,
+    stream_type TEXT NOT NULL DEFAULT 'run',
+    owner_id TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'info',
+    agent_id TEXT,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_exec_events_stream ON execution_events(stream_id, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_exec_events_owner ON execution_events(owner_id, seq DESC);
+"""
+
+_MIGRATION_V7 = """
+-- Batch 4 (AUD-011): SQLite FTS5 full-text index on scoped_memory (lexical retrieval, NOT semantic vectors)
+CREATE VIRTUAL TABLE IF NOT EXISTS scoped_memory_fts USING fts5(
+    memory_id UNINDEXED,
+    owner_id UNINDEXED,
+    namespace UNINDEXED,
+    scope_id UNINDEXED,
+    memory_key,
+    content,
+    tags_text,
+    tokenize = 'unicode61'
+);
+
+INSERT INTO scoped_memory_fts (memory_id, owner_id, namespace, scope_id, memory_key, content, tags_text)
+SELECT memory_id, owner_id, namespace, scope_id, memory_key, content, tags_json
+FROM scoped_memory
+WHERE memory_id NOT IN (SELECT memory_id FROM scoped_memory_fts);
+
+CREATE TRIGGER IF NOT EXISTS trg_scoped_memory_ai AFTER INSERT ON scoped_memory BEGIN
+    INSERT INTO scoped_memory_fts (memory_id, owner_id, namespace, scope_id, memory_key, content, tags_text)
+    VALUES (new.memory_id, new.owner_id, new.namespace, new.scope_id, new.memory_key, new.content, new.tags_json);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_scoped_memory_ad AFTER DELETE ON scoped_memory BEGIN
+    DELETE FROM scoped_memory_fts WHERE memory_id = old.memory_id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_scoped_memory_au AFTER UPDATE ON scoped_memory BEGIN
+    DELETE FROM scoped_memory_fts WHERE memory_id = old.memory_id;
+    INSERT INTO scoped_memory_fts (memory_id, owner_id, namespace, scope_id, memory_key, content, tags_text)
+    VALUES (new.memory_id, new.owner_id, new.namespace, new.scope_id, new.memory_key, new.content, new.tags_json);
+END;
+"""
+
 
 class Database:
-    """Thread-safe SQLite database wrapper with WAL mode, bounded Queue pool, SAVEPOINT nested transactions, and backup."""
+    """Thread-safe SQLite database wrapper with WAL mode, bounded Queue pool, atomic BEGIN IMMEDIATE writes, SAVEPOINT nested transactions, and backup."""
 
     def __init__(self, db_path: Path | str | None = None, *, pool_size: int = 6) -> None:
         self.db_path = Path(db_path or settings.db_path).resolve()
@@ -253,14 +332,19 @@ class Database:
         self._pool_size = max(1, int(pool_size))
         self._pool: queue.Queue[sqlite3.Connection] = queue.Queue(maxsize=self._pool_size)
         self._pool_lock = threading.Lock()
-        self._tx_lock = threading.RLock()
         self._local = threading.local()
         self._all_conns: set[sqlite3.Connection] = set()
         self._closed = False
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+        # isolation_level=None enables explicit BEGIN / BEGIN IMMEDIATE / SAVEPOINT control
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=10.0,
+            check_same_thread=False,
+            isolation_level=None,
+        )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA journal_mode = WAL;")
@@ -313,7 +397,7 @@ class Database:
                 pass
 
     def close_connections(self) -> None:
-        with self._tx_lock:
+        with self._pool_lock:
             self._closed = True
             while True:
                 try:
@@ -324,15 +408,14 @@ class Database:
                         pass
                 except queue.Empty:
                     break
-            with self._pool_lock:
-                for c in list(self._all_conns):
-                    try:
-                        c.close()
-                    except sqlite3.Error:
-                        pass
-                self._all_conns.clear()
-            self._local.active_conn = None
-            self._local.tx_depth = 0
+            for c in list(self._all_conns):
+                try:
+                    c.close()
+                except sqlite3.Error:
+                    pass
+            self._all_conns.clear()
+        self._local.active_conn = None
+        self._local.tx_depth = 0
 
     def __del__(self) -> None:
         try:
@@ -340,45 +423,74 @@ class Database:
         except Exception:
             pass
 
-    @contextmanager
-    def connection(self) -> Iterator[sqlite3.Connection]:
-        """Checkout a bounded pooled connection with SAVEPOINT-safe nested transaction support."""
-        with self._tx_lock:
-            depth = int(getattr(self._local, "tx_depth", 0))
-            if depth > 0:
-                # Nested transaction on same thread: use SAVEPOINT so inner exit NEVER commits outer tx!
-                conn: sqlite3.Connection = self._local.active_conn
-                next_depth = depth + 1
-                sp_name = f"sp_{next_depth}"
-                self._local.tx_depth = next_depth
-                conn.execute(f"SAVEPOINT {sp_name}")
-                try:
-                    yield conn
-                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-                except Exception:
-                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
-                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-                    raise
-                finally:
-                    self._local.tx_depth = depth
+    @staticmethod
+    def _begin_with_retry(conn: sqlite3.Connection, *, immediate: bool) -> None:
+        stmt = "BEGIN IMMEDIATE" if immediate else "BEGIN"
+        deadline = time.monotonic() + 8.0
+        delay = 0.005
+        while True:
+            try:
+                conn.execute(stmt)
                 return
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and time.monotonic() < deadline:
+                    time.sleep(delay)
+                    delay = min(0.1, delay * 1.5)
+                    continue
+                raise
 
-            conn = self._checkout()
-            self._local.active_conn = conn
-            self._local.tx_depth = 1
+    @contextmanager
+    def connection(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        """Checkout a pooled connection without global lock serialization; supports SAVEPOINT nesting."""
+        depth = int(getattr(self._local, "tx_depth", 0))
+        if depth > 0:
+            # Nested transaction on same thread: use SAVEPOINT so inner exit NEVER commits outer tx!
+            conn: sqlite3.Connection = self._local.active_conn
+            next_depth = depth + 1
+            sp_name = f"sp_{next_depth}"
+            self._local.tx_depth = next_depth
+            conn.execute(f"SAVEPOINT {sp_name}")
             try:
                 yield conn
-                conn.commit()
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
             except Exception:
-                conn.rollback()
+                conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
                 raise
             finally:
-                self._local.active_conn = None
-                self._local.tx_depth = 0
-                self._checkin(conn)
+                self._local.tx_depth = depth
+            return
+
+        conn = self._checkout()
+        self._local.active_conn = conn
+        self._local.tx_depth = 1
+        try:
+            self._begin_with_retry(conn, immediate=immediate)
+            yield conn
+            if conn.in_transaction:
+                conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+        finally:
+            self._local.active_conn = None
+            self._local.tx_depth = 0
+            self._checkin(conn)
+
+    @contextmanager
+    def write_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Atomic write transaction acquiring SQLite RESERVED lock upfront via BEGIN IMMEDIATE."""
+        with self.connection(immediate=True) as conn:
+            yield conn
 
     def _init_schema(self) -> None:
-        with self.connection() as conn:
+        conn = self._checkout()
+        try:
             conn.executescript(_MIGRATION_V1)
             for version, script in (
                 (1, None),
@@ -386,6 +498,8 @@ class Database:
                 (3, _MIGRATION_V3),
                 (4, _MIGRATION_V4),
                 (5, _MIGRATION_V5),
+                (6, _MIGRATION_V6),
+                (7, _MIGRATION_V7),
             ):
                 row = conn.execute(
                     "SELECT version FROM schema_migrations WHERE version = ?", (version,)
@@ -398,6 +512,8 @@ class Database:
                         (version, time.time()),
                     )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
+        finally:
+            self._checkin(conn)
 
     def schema_version(self) -> int:
         with self.connection() as conn:
@@ -653,8 +769,22 @@ class Database:
         except json.JSONDecodeError:
             return dict(default or {})
 
-    def set_system_state(self, key: str, value: dict[str, Any]) -> None:
+    def resolve_stream_owner(self, stream_id: str) -> str | None:
+        """Resolve authoritative owner_id for a run_id, job_id, task_id, or persisted event stream."""
         with self.connection() as conn:
+            for query in (
+                "SELECT owner_id FROM jobs WHERE job_id = ? LIMIT 1",
+                "SELECT owner_id FROM agency_runs WHERE run_id = ? LIMIT 1",
+                "SELECT owner_id FROM tasks WHERE task_id = ? LIMIT 1",
+                "SELECT owner_id FROM execution_events WHERE stream_id = ? ORDER BY seq ASC LIMIT 1",
+            ):
+                row = conn.execute(query, (stream_id,)).fetchone()
+                if row is not None:
+                    return str(row["owner_id"])
+        return None
+
+    def set_system_state(self, key: str, value: dict[str, Any]) -> None:
+        with self.write_transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO system_state (state_key, value_json, updated_at)
@@ -669,14 +799,13 @@ class Database:
     def backup_to(self, destination: Path | str) -> Path:
         dest = Path(destination).resolve()
         dest.parent.mkdir(parents=True, exist_ok=True)
-        with self._tx_lock:
-            src_conn = self._connect()
-            dst_conn = sqlite3.connect(str(dest))
-            try:
-                src_conn.backup(dst_conn)
-            finally:
-                dst_conn.close()
-                src_conn.close()
+        src_conn = self._connect()
+        dst_conn = sqlite3.connect(str(dest))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
         return dest
 
 

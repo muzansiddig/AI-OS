@@ -1,0 +1,32 @@
+# Render.com Blueprint — 1-Click Cloud Live Demo for AI-OS V2
+# Deploy at: https://dashboard.render.com/blueprint/new?repo=https://github.com/muzansiddig/AI-OS
+services:
+  - type: web
+    name: ai-os-demo
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: frankfurt
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: AI_OS_API_KEY
+        generateValue: true
+      - key: AI_OS_INTERNAL_TOKEN
+        generateValue: true
+      - key: AI_OS_SANDBOX_MODE
+        value: restricted
+      - key: AI_OS_ALLOW_UNRESTRICTED_EXECUTION
+        value: "false"
+      - key: AI_OS_PERSISTENT_MEMORY_ENABLED
+        value: "true"
+      - key: AI_OS_RATE_LIMIT_RPM
+        value: "60"
+      - key: AI_OS_MAX_INFERENCE_CONCURRENCY
+        value: "1"
+      - key: AI_OS_MAX_AGENT_CONCURRENCY
+        value: "1"
+      - key: OLLAMA_BASE_URL
+        value: http://127.0.0.1:11434
+      - key: OLLAMA_MODEL
+        value: qwen3:8b

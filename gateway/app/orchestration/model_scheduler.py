@@ -64,6 +64,10 @@ class InferenceResult:
     duration_ms: float
     prompt_sha256: str = ""
     error: str | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    error_class: str | None = None
+    attempts: int = 1
 
     def to_telemetry(self) -> dict[str, Any]:
         return {
@@ -74,12 +78,20 @@ class InferenceResult:
             "duration_ms": self.duration_ms,
             "prompt_sha256": self.prompt_sha256,
             "error": self.error,
+            "error_class": self.error_class,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "attempts": self.attempts,
             "output_chars": len(self.content or ""),
         }
 
 
+ModelTier = Literal["default", "fast", "reasoning", "classifier", "planner", "agent", "summarizer"]
+_TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+
 class ModelScheduler:
-    """Thread-safe bounded-concurrency scheduler for local Ollama inference."""
+    """Thread-safe bounded-concurrency scheduler for local Ollama inference with token & failure telemetry."""
 
     def __init__(
         self,
@@ -91,11 +103,9 @@ class ModelScheduler:
         test_backend: TestBackendFn | None = None,
     ) -> None:
         self.max_concurrency = max(1, max_concurrency or settings.max_inference_concurrency)
-        self.ollama_base_url = (ollama_base_url or settings.ollama_base_url).rstrip("/")
-        self.default_model = (default_model or settings.raw_ollama_model).removeprefix("ollama/")
-        self.fast_model = settings.fast_model.removeprefix("ollama/")
-        self.reasoning_model = settings.reasoning_model.removeprefix("ollama/")
-        self.default_timeout = default_timeout or settings.ollama_timeout
+        self._ollama_base_url_override = ollama_base_url.rstrip("/") if ollama_base_url else None
+        self._default_model_override = default_model.removeprefix("ollama/") if default_model else None
+        self._default_timeout_override = default_timeout
         # Explicitly separated test double (ONLY for deterministic unit/causal tests; never reported as "ollama")
         self._test_backend = test_backend
         self._sem = threading.BoundedSemaphore(self.max_concurrency)
@@ -107,6 +117,29 @@ class ModelScheduler:
         self._test_double_successes = 0
         self._ollama_failures = 0
         self._latency_sum_ms = 0.0
+        self._prompt_tokens_total = 0
+        self._completion_tokens_total = 0
+        self._error_classes: dict[str, int] = {}
+
+    @property
+    def ollama_base_url(self) -> str:
+        return self._ollama_base_url_override or settings.ollama_base_url
+
+    @property
+    def default_model(self) -> str:
+        return self._default_model_override or settings.raw_ollama_model
+
+    @property
+    def fast_model(self) -> str:
+        return self._default_model_override or settings.fast_model.removeprefix("ollama/")
+
+    @property
+    def reasoning_model(self) -> str:
+        return self._default_model_override or settings.reasoning_model.removeprefix("ollama/")
+
+    @property
+    def default_timeout(self) -> float:
+        return self._default_timeout_override or settings.ollama_timeout
 
     def preflight_check(
         self,
@@ -198,12 +231,22 @@ class ModelScheduler:
                 error=f"{type(exc).__name__}: cannot reach Ollama at {self.ollama_base_url}",
             )
 
-    def resolve_model_for_tier(self, model_tier: Literal["default", "fast", "reasoning"] = "default") -> str:
-        if model_tier == "fast":
-            return self.fast_model
-        if model_tier == "reasoning":
-            return self.reasoning_model
-        return self.default_model
+    def resolve_model_for_tier(self, model_tier: ModelTier = "default") -> str:
+        if self._default_model_override:
+            return self._default_model_override
+        mapping = {
+            "fast": settings.fast_model,
+            "reasoning": settings.reasoning_model,
+            "classifier": settings.classifier_model,
+            "planner": settings.planner_model,
+            "agent": settings.agent_model,
+            "summarizer": settings.summarizer_model,
+            "default": settings.default_model,
+        }
+        return mapping.get(model_tier, settings.default_model).removeprefix("ollama/")
+
+    def _record_error_class(self, error_class: str) -> None:
+        self._error_classes[error_class] = self._error_classes.get(error_class, 0) + 1
 
     def acquire_slot(self, timeout: float = 10.0) -> bool:
         """Acquire a shared inference slot across all callers while updating unified scheduler telemetry."""
@@ -217,16 +260,29 @@ class ModelScheduler:
                 self._active += 1
             else:
                 self._ollama_failures += 1
+                self._record_error_class("queue_timeout")
         return acquired
 
-    def release_slot(self, *, duration_ms: float = 0.0, succeeded: bool | None = None) -> None:
+    def release_slot(
+        self,
+        *,
+        duration_ms: float = 0.0,
+        succeeded: bool | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        error_class: str | None = None,
+    ) -> None:
         with self._lock:
             self._active = max(0, self._active - 1)
             if succeeded is True:
                 self._ollama_successes += 1
                 self._latency_sum_ms += duration_ms
+                self._prompt_tokens_total += max(0, int(prompt_tokens))
+                self._completion_tokens_total += max(0, int(completion_tokens))
             elif succeeded is False:
                 self._ollama_failures += 1
+                if error_class:
+                    self._record_error_class(error_class)
         self._sem.release()
 
     def generate(
@@ -241,9 +297,10 @@ class ModelScheduler:
         json_mode: bool = False,
         cancel_event: threading.Event | None = None,
         allow_network: bool = True,
-        model_tier: Literal["default", "fast", "reasoning"] = "default",
+        model_tier: ModelTier = "default",
+        max_retries: int = 0,
     ) -> InferenceResult:
-        """Schedule a bounded local LLM call through the centralized queue."""
+        """Schedule a bounded local LLM call through the centralized queue with failure classification & bounded retries."""
         chosen_model = self.resolve_model_for_tier(model_tier)
         prompt_hash = hashlib.sha256(
             f"{system_prompt}\n---\n{user_prompt}".encode("utf-8", errors="replace")
@@ -258,6 +315,7 @@ class ModelScheduler:
                 duration_ms=0.0,
                 prompt_sha256=prompt_hash,
                 error="cancelled",
+                error_class="cancelled",
             )
 
         if self._test_backend is not None:
@@ -267,29 +325,38 @@ class ModelScheduler:
             try:
                 content = self._test_backend(agent_id, system_prompt, user_prompt)
                 dur = round((time.monotonic() - t0) * 1000.0, 2)
+                est_prompt = max(1, (len(system_prompt) + len(user_prompt)) // 4)
+                est_comp = max(1, len(content or "") // 4)
                 with self._lock:
                     self._test_double_successes += 1
                     self._latency_sum_ms += dur
+                    self._prompt_tokens_total += est_prompt
+                    self._completion_tokens_total += est_comp
                 return InferenceResult(
                     success=True,
                     content=content,
                     source="test_double",
-                    model=f"test_double:{self.default_model}",
+                    model=f"test_double:{chosen_model}",
                     duration_ms=dur,
                     prompt_sha256=prompt_hash,
+                    prompt_tokens=est_prompt,
+                    completion_tokens=est_comp,
                 )
             except Exception as exc:
                 dur = round((time.monotonic() - t0) * 1000.0, 2)
+                err_cls = "timeout" if isinstance(exc, TimeoutError) else "backend_error"
                 with self._lock:
                     self._ollama_failures += 1
+                    self._record_error_class(err_cls)
                 return InferenceResult(
                     success=False,
                     content="",
                     source="unavailable",
-                    model=f"test_double:{self.default_model}",
+                    model=f"test_double:{chosen_model}",
                     duration_ms=dur,
                     prompt_sha256=prompt_hash,
                     error=str(exc)[:200],
+                    error_class=err_cls,
                 )
 
         if not allow_network:
@@ -297,10 +364,11 @@ class ModelScheduler:
                 success=False,
                 content="",
                 source="unavailable",
-                model=self.default_model,
+                model=chosen_model,
                 duration_ms=0.0,
                 prompt_sha256=prompt_hash,
                 error="offline_mode",
+                error_class="unavailable",
             )
 
         with self._lock:
@@ -312,33 +380,28 @@ class ModelScheduler:
             with self._lock:
                 self._queued = max(0, self._queued - 1)
                 self._ollama_failures += 1
+                self._record_error_class("queue_timeout")
             return InferenceResult(
                 success=False,
                 content="",
                 source="unavailable",
-                model=self.default_model,
+                model=chosen_model,
                 duration_ms=0.0,
                 prompt_sha256=prompt_hash,
                 error="scheduler_queue_timeout",
+                error_class="queue_timeout",
             )
 
         with self._lock:
             self._queued = max(0, self._queued - 1)
             self._active += 1
 
+        bounded_retries = max(0, min(int(max_retries), 2))
         t0 = time.monotonic()
+        last_err = "unknown"
+        last_err_class = "unavailable"
+        attempts_used = 0
         try:
-            if cancel_event and cancel_event.is_set():
-                return InferenceResult(
-                    success=False,
-                    content="",
-                    source="unavailable",
-                    model=chosen_model,
-                    duration_ms=0.0,
-                    prompt_sha256=prompt_hash,
-                    error="cancelled",
-                )
-
             payload: dict[str, Any] = {
                 "model": chosen_model,
                 "messages": [
@@ -355,48 +418,85 @@ class ModelScheduler:
                 payload["format"] = "json"
 
             eff_timeout = min(timeout or self.default_timeout, 120.0)
-            resp = httpx.post(
-                f"{self.ollama_base_url}/api/chat",
-                json=payload,
-                timeout=eff_timeout,
-            )
+            for attempt in range(1, bounded_retries + 2):
+                attempts_used = attempt
+                if cancel_event and cancel_event.is_set():
+                    return InferenceResult(
+                        success=False,
+                        content="",
+                        source="unavailable",
+                        model=chosen_model,
+                        duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
+                        prompt_sha256=prompt_hash,
+                        error="cancelled",
+                        error_class="cancelled",
+                        attempts=attempts_used,
+                    )
+                try:
+                    resp = httpx.post(
+                        f"{self.ollama_base_url}/api/chat",
+                        json=payload,
+                        timeout=eff_timeout,
+                    )
+                    dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                    if resp.status_code == 200:
+                        body = resp.json()
+                        text = (body.get("message") or {}).get("content", "").strip()
+                        p_tok = int(body.get("prompt_eval_count") or 0)
+                        c_tok = int(body.get("eval_count") or 0)
+                        with self._lock:
+                            self._ollama_successes += 1
+                            self._latency_sum_ms += dur_ms
+                            self._prompt_tokens_total += max(0, p_tok)
+                            self._completion_tokens_total += max(0, c_tok)
+                        return InferenceResult(
+                            success=True,
+                            content=text,
+                            source="ollama",
+                            model=chosen_model,
+                            duration_ms=dur_ms,
+                            prompt_sha256=prompt_hash,
+                            prompt_tokens=max(0, p_tok),
+                            completion_tokens=max(0, c_tok),
+                            attempts=attempts_used,
+                        )
+                    last_err = f"ollama_http_{resp.status_code}"
+                    if resp.status_code == 429:
+                        last_err_class = "rate_limit"
+                    elif resp.status_code in _TRANSIENT_HTTP_CODES:
+                        last_err_class = "transient_http"
+                    else:
+                        last_err_class = "permanent"
+                        break  # Never retry permanent 4xx errors
+                except httpx.TimeoutException:
+                    last_err = "TimeoutException"
+                    last_err_class = "timeout"
+                except httpx.ConnectError:
+                    last_err = "ConnectError"
+                    last_err_class = "unavailable"
+                    break  # Local daemon down — fail fast instead of stalling retries
+                except Exception as exc:
+                    last_err = type(exc).__name__
+                    last_err_class = "client_error"
+                    break
+
+                if attempt <= bounded_retries:
+                    time.sleep(min(1.0, 0.2 * attempt))
+
             dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            if resp.status_code == 200:
-                text = (resp.json().get("message") or {}).get("content", "").strip()
-                with self._lock:
-                    self._ollama_successes += 1
-                    self._latency_sum_ms += dur_ms
-                return InferenceResult(
-                    success=True,
-                    content=text,
-                    source="ollama",
-                    model=chosen_model,
-                    duration_ms=dur_ms,
-                    prompt_sha256=prompt_hash,
-                )
             with self._lock:
                 self._ollama_failures += 1
+                self._record_error_class(last_err_class)
             return InferenceResult(
                 success=False,
                 content="",
                 source="unavailable",
-                model=self.default_model,
+                model=chosen_model,
                 duration_ms=dur_ms,
                 prompt_sha256=prompt_hash,
-                error=f"ollama_http_{resp.status_code}",
-            )
-        except Exception as exc:
-            dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            with self._lock:
-                self._ollama_failures += 1
-            return InferenceResult(
-                success=False,
-                content="",
-                source="unavailable",
-                model=self.default_model,
-                duration_ms=dur_ms,
-                prompt_sha256=prompt_hash,
-                error=type(exc).__name__,
+                error=last_err,
+                error_class=last_err_class,
+                attempts=attempts_used,
             )
         finally:
             with self._lock:
@@ -407,8 +507,15 @@ class ModelScheduler:
         with self._lock:
             total_ok = self._ollama_successes + self._test_double_successes
             avg_ms = round(self._latency_sum_ms / total_ok, 2) if total_ok else 0.0
+            failure_rate = round(self._ollama_failures / self._total_calls, 4) if self._total_calls else 0.0
             return {
                 "model": self.default_model,
+                "role_models": {
+                    "classifier": self.resolve_model_for_tier("classifier"),
+                    "planner": self.resolve_model_for_tier("planner"),
+                    "agent": self.resolve_model_for_tier("agent"),
+                    "summarizer": self.resolve_model_for_tier("summarizer"),
+                },
                 "max_concurrency": self.max_concurrency,
                 "active": self._active,
                 "queued": self._queued,
@@ -416,6 +523,10 @@ class ModelScheduler:
                 "ollama_successes": self._ollama_successes,
                 "test_double_successes": self._test_double_successes,
                 "ollama_failures": self._ollama_failures,
+                "failure_rate": failure_rate,
+                "error_classes": dict(self._error_classes),
+                "total_prompt_tokens": self._prompt_tokens_total,
+                "total_completion_tokens": self._completion_tokens_total,
                 "avg_latency_ms": avg_ms,
             }
 

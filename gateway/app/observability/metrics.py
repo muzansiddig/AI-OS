@@ -1,4 +1,4 @@
-"""Lightweight in-process metrics & trace-span helpers (JSON + Prometheus text format)."""
+"""Lightweight in-process metrics, failure classification, & OpenTelemetry-compatible span hooks (JSON + Prometheus)."""
 
 from __future__ import annotations
 
@@ -6,12 +6,14 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from typing import Any
+from typing import Any, Callable
 
 try:
     import psutil
 except Exception:
     psutil = None  # type: ignore[assignment]
+
+SpanExporterFn = Callable[[dict[str, Any]], None]
 
 
 def new_trace_id() -> str:
@@ -23,7 +25,7 @@ def new_span_id() -> str:
 
 
 class MetricsRegistry:
-    """Thread-safe observability metrics for HTTP requests, agent dispatches, jobs, and RAM."""
+    """Thread-safe observability metrics for HTTP, services, jobs, retries, cancellations, failure classes, and spans."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -33,6 +35,50 @@ class MetricsRegistry:
         self._http_latency_count: int = 0
         self._http_latency_max_ms: float = 0.0
         self._service_calls: dict[str, dict[str, Any]] = {}
+        self._job_retries_total: int = 0
+        self._job_cancellations_total: int = 0
+        self._failure_classes: dict[str, int] = defaultdict(int)
+        self._span_exporters: list[SpanExporterFn] = []
+        self._spans_recorded: int = 0
+
+    def register_span_exporter(self, exporter: SpanExporterFn) -> None:
+        """Attach an optional OpenTelemetry or custom span exporter callback."""
+        with self._lock:
+            if exporter not in self._span_exporters:
+                self._span_exporters.append(exporter)
+
+    def clear_span_exporters(self) -> None:
+        with self._lock:
+            self._span_exporters.clear()
+
+    def record_span(
+        self,
+        *,
+        name: str,
+        trace_id: str,
+        span_id: str,
+        duration_ms: float,
+        status: str = "ok",
+        attributes: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        span = {
+            "name": name,
+            "trace_id": trace_id,
+            "span_id": span_id,
+            "duration_ms": round(float(duration_ms), 2),
+            "status": status,
+            "timestamp": round(time.time(), 3),
+            "attributes": dict(attributes or {}),
+        }
+        with self._lock:
+            self._spans_recorded += 1
+            exporters = list(self._span_exporters)
+        for exp in exporters:
+            try:
+                exp(span)
+            except Exception:
+                pass
+        return span
 
     def record_http(self, method: str, path: str, status_code: int, duration_ms: float) -> None:
         with self._lock:
@@ -42,7 +88,14 @@ class MetricsRegistry:
             if duration_ms > self._http_latency_max_ms:
                 self._http_latency_max_ms = duration_ms
 
-    def record_service_call(self, service: str, success: bool, duration_ms: float) -> None:
+    def record_service_call(
+        self,
+        service: str,
+        success: bool,
+        duration_ms: float,
+        *,
+        error_class: str | None = None,
+    ) -> None:
         with self._lock:
             entry = self._service_calls.setdefault(
                 service,
@@ -53,14 +106,30 @@ class MetricsRegistry:
                 entry["successes"] += 1
             else:
                 entry["failures"] += 1
+                self._failure_classes[(error_class or "service_error").strip().lower()] += 1
             entry["latency_sum_ms"] += duration_ms
             entry["max_ms"] = max(entry["max_ms"], duration_ms)
+
+    def record_job_retry(self, error_class: str = "retryable") -> None:
+        with self._lock:
+            self._job_retries_total += 1
+            self._failure_classes[error_class.strip().lower() or "retryable"] += 1
+
+    def record_job_cancellation(self) -> None:
+        with self._lock:
+            self._job_cancellations_total += 1
+
+    def record_failure(self, error_class: str) -> None:
+        with self._lock:
+            self._failure_classes[error_class.strip().lower() or "unknown"] += 1
 
     def snapshot(
         self,
         *,
         job_stats: dict[str, int] | None = None,
         breaker_stats: dict[str, dict[str, Any]] | None = None,
+        model_stats: dict[str, Any] | None = None,
+        event_bus_stats: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             avg_ms = (
@@ -79,6 +148,10 @@ class MetricsRegistry:
                 }
             total_requests = sum(self._http_counts.values())
             error_requests = sum(cnt for (_, _, code), cnt in self._http_counts.items() if code >= 400)
+            retries_total = self._job_retries_total
+            cancels_total = self._job_cancellations_total
+            failure_classes = dict(self._failure_classes)
+            spans_total = self._spans_recorded
 
         rss_mb = None
         if psutil is not None:
@@ -98,7 +171,13 @@ class MetricsRegistry:
             },
             "services": services_view,
             "jobs": job_stats or {},
+            "job_retries_total": retries_total,
+            "job_cancellations_total": cancels_total,
+            "failure_classes": failure_classes,
             "circuit_breakers": breaker_stats or {},
+            "model_scheduler": model_stats or {},
+            "event_bus": event_bus_stats or {},
+            "spans_recorded": spans_total,
         }
 
     def to_prometheus(
@@ -106,8 +185,15 @@ class MetricsRegistry:
         *,
         job_stats: dict[str, int] | None = None,
         breaker_stats: dict[str, dict[str, Any]] | None = None,
+        model_stats: dict[str, Any] | None = None,
+        event_bus_stats: dict[str, int] | None = None,
     ) -> str:
-        snap = self.snapshot(job_stats=job_stats, breaker_stats=breaker_stats)
+        snap = self.snapshot(
+            job_stats=job_stats,
+            breaker_stats=breaker_stats,
+            model_stats=model_stats,
+            event_bus_stats=event_bus_stats,
+        )
         lines = [
             "# HELP ai_os_uptime_seconds Gateway uptime in seconds",
             "# TYPE ai_os_uptime_seconds gauge",
@@ -121,6 +207,12 @@ class MetricsRegistry:
             "# HELP ai_os_http_avg_latency_ms Average HTTP latency in milliseconds",
             "# TYPE ai_os_http_avg_latency_ms gauge",
             f"ai_os_http_avg_latency_ms {snap['http']['avg_latency_ms']}",
+            "# HELP ai_os_job_retries_total Total job retries scheduled",
+            "# TYPE ai_os_job_retries_total counter",
+            f"ai_os_job_retries_total {snap['job_retries_total']}",
+            "# HELP ai_os_job_cancellations_total Total jobs cancelled",
+            "# TYPE ai_os_job_cancellations_total counter",
+            f"ai_os_job_cancellations_total {snap['job_cancellations_total']}",
         ]
         if snap["process_rss_mb"] is not None:
             lines.extend(
@@ -132,9 +224,16 @@ class MetricsRegistry:
             )
         for state, cnt in (job_stats or {}).items():
             lines.append(f'ai_os_jobs_count{{state="{state}"}} {cnt}')
+        for fcls, cnt in snap["failure_classes"].items():
+            safe_cls = str(fcls).replace('"', "")
+            lines.append(f'ai_os_failures_total{{error_class="{safe_cls}"}} {cnt}')
         for svc, info in (breaker_stats or {}).items():
             is_open = 1 if info.get("state") == "OPEN" else 0
             lines.append(f'ai_os_circuit_breaker_open{{service="{svc}"}} {is_open}')
+        if model_stats:
+            lines.append(f"ai_os_model_calls_total {int(model_stats.get('total_calls', 0))}")
+            lines.append(f"ai_os_model_prompt_tokens_total {int(model_stats.get('total_prompt_tokens', 0))}")
+            lines.append(f"ai_os_model_completion_tokens_total {int(model_stats.get('total_completion_tokens', 0))}")
         return "\n".join(lines) + "\n"
 
 

@@ -60,6 +60,7 @@ from app.services.client import client
 from app.services.dispatcher import dispatcher
 from app.services.registry import service_registry
 from app.services.self_improvement import self_improvement_engine
+from app.skills.registry import SkillValidationError, skill_registry
 from app.storage.database import db
 from app.workspace import WORKSPACE
 
@@ -119,13 +120,17 @@ def _background_job_executor(job: dict) -> dict:
         scopes=effective_scopes,
         token_fingerprint="job_worker",
     )
+    ctx_data = dict(job.get("context") or {})
+    use_pmem = bool(ctx_data.pop("use_persistent_memory", False))
     return asyncio.run(
         orchestrator.execute_async(
             principal=principal,
             prompt=job["prompt"],
             session_id=job.get("session_id"),
-            request_context=job.get("context") or {},
+            request_context=ctx_data,
             request_id=job.get("trace_id"),
+            use_persistent_memory=use_pmem,
+            job_id=job.get("job_id"),
         )
     )
 
@@ -407,15 +412,23 @@ async def health():
 
 @app.get("/ready")
 async def readiness():
-    db_ok = db.is_healthy()
-    ollama_info = await client.check_ollama_health()
-    sandbox = detect_sandbox_status()
+    def _probe_local():
+        healthy = db.is_healthy()
+        ver = db.schema_version() if healthy else 0
+        j_stats = job_queue.stats() if healthy else {}
+        sb = detect_sandbox_status()
+        return healthy, ver, j_stats, sb
+
+    (db_ok, schema_ver, j_stats, sandbox), ollama_info = await asyncio.gather(
+        asyncio.to_thread(_probe_local),
+        client.check_ollama_health(),
+    )
     payload = {
         "ready": db_ok,
         "service": "gateway",
-        "database": {"healthy": db_ok, "schema_version": db.schema_version()},
+        "database": {"healthy": db_ok, "schema_version": schema_ver},
         "ollama": ollama_info,
-        "jobs": job_queue.stats(),
+        "jobs": j_stats,
         "sandbox": {
             "mode": sandbox.mode,
             "os_sandbox_enforced": sandbox.os_sandbox_enforced,
@@ -443,10 +456,16 @@ def list_services(_principal: Principal = Depends(require_principal("services"))
             "risk_level": cfg.risk_level,
             "supports_cancellation": cfg.supports_cancellation,
             "enabled": cfg.enabled,
+            "status": cfg.status,
+            "last_check": cfg.last_check,
+            "metadata": dict(cfg.metadata),
             "circuit_state": circuit_breakers.state(cfg.name).value,
             "active_jobs": dispatcher.limiter.active_count(cfg.name),
         }
-    return {"services": services_info}
+    return {
+        "config_version": service_registry.config_version,
+        "services": services_info,
+    }
 
 
 @app.get("/services/health")
@@ -455,12 +474,126 @@ async def services_health(_principal: Principal = Depends(require_principal("ser
     checks = await asyncio.gather(
         *[client.check_health(service_registry.services[n].url) for n in names]
     )
-    return {"services_health": dict(zip(names, checks))}
+    results = dict(zip(names, checks))
+    for name, info in results.items():
+        service_registry.update_health(
+            name,
+            healthy=bool(info.get("healthy")),
+            latency_ms=info.get("latency_ms"),
+            error=info.get("error"),
+        )
+    return {"services_health": results}
+
+
+@app.post("/services/{service_name}/toggle")
+def toggle_service(
+    service_name: str,
+    enabled: bool,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    try:
+        cfg = service_registry.set_enabled(service_name, enabled)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    db.record_audit(
+        "service_toggled",
+        "enabled" if cfg.enabled else "disabled",
+        owner_id=principal.owner_id,
+        request_id=request_id_var.get(),
+        resource=service_name,
+    )
+    return {"service": cfg.name, "enabled": cfg.enabled, "status": cfg.status}
+
+
+@app.post("/services/reload")
+def reload_services(
+    config_path: str | None = None,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    target = config_path or os.getenv("AI_OS_SERVICES_CONFIG", "").strip()
+    if not target:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide config_path or set AI_OS_SERVICES_CONFIG to reload service registry.",
+        )
+    try:
+        summary = service_registry.reload_from_file(target)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.record_audit(
+        "service_registry_reloaded",
+        "reloaded",
+        owner_id=principal.owner_id,
+        request_id=request_id_var.get(),
+        resource=target,
+        details=summary,
+    )
+    return summary
 
 
 @app.get("/tools")
 def list_tools(_principal: Principal = Depends(require_principal("services"))):
     return {"tools": tool_registry.list_tools()}
+
+
+@app.get("/skills")
+def list_skills(
+    active_only: bool = False,
+    _principal: Principal = Depends(require_principal("services")),
+):
+    return {
+        "skills": skill_registry.list_skills(active_only=active_only),
+        "load_errors": skill_registry.load_errors(),
+    }
+
+
+@app.get("/skills/{skill_name}")
+def get_skill(
+    skill_name: str,
+    _principal: Principal = Depends(require_principal("services")),
+):
+    sk = skill_registry.get_skill(skill_name)
+    if sk is None:
+        raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found.")
+    return sk.to_detail_dict()
+
+
+@app.post("/skills/{skill_name}/activate")
+def activate_skill(
+    skill_name: str,
+    active: bool = True,
+    test_passed: bool = False,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    try:
+        sk = skill_registry.set_skill_activation(skill_name, active=active, test_passed=test_passed)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SkillValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.record_audit(
+        "skill_activation_updated",
+        "active" if sk.active else "inactive",
+        owner_id=principal.owner_id,
+        request_id=request_id_var.get(),
+        resource=f"skill:{skill_name}",
+        details={"origin": sk.origin, "test_passed": test_passed},
+    )
+    return sk.to_summary_dict()
+
+
+@app.post("/skills/reload")
+def reload_skills(principal: Principal = Depends(require_principal("approvals"))):
+    summary = skill_registry.reload()
+    db.record_audit(
+        "skills_reloaded",
+        "reloaded",
+        owner_id=principal.owner_id,
+        request_id=request_id_var.get(),
+        resource="skills",
+        details=summary,
+    )
+    return summary
 
 
 @app.get("/metrics")
@@ -470,12 +603,24 @@ def get_metrics(
 ):
     job_stats = job_queue.stats()
     breaker_stats = circuit_breakers.snapshot()
+    model_stats = model_scheduler.stats()
+    bus_stats = execution_event_bus.stats()
     if format == "prometheus":
         return PlainTextResponse(
-            metrics.to_prometheus(job_stats=job_stats, breaker_stats=breaker_stats),
+            metrics.to_prometheus(
+                job_stats=job_stats,
+                breaker_stats=breaker_stats,
+                model_stats=model_stats,
+                event_bus_stats=bus_stats,
+            ),
             media_type="text/plain; version=0.0.4",
         )
-    return metrics.snapshot(job_stats=job_stats, breaker_stats=breaker_stats)
+    return metrics.snapshot(
+        job_stats=job_stats,
+        breaker_stats=breaker_stats,
+        model_stats=model_stats,
+        event_bus_stats=bus_stats,
+    )
 
 
 @app.get("/config/safe")
@@ -582,7 +727,7 @@ async def chat(
     request: ChatRequest,
     principal: Principal = Depends(require_principal("chat")),
 ):
-    _check_kill_switch()
+    await asyncio.to_thread(_check_kill_switch)
     return await orchestrator.execute_async(
         principal=principal,
         prompt=request.prompt,
@@ -593,6 +738,29 @@ async def chat(
     )
 
 
+@app.post("/chat/async", status_code=status.HTTP_202_ACCEPTED)
+def chat_async(
+    request: JobCreateRequest,
+    principal: Principal = Depends(require_principal("chat")),
+):
+    """Asynchronous companion to POST /chat — submits a durable job preserving exact caller scopes."""
+    _check_kill_switch()
+    ctx_payload = dict(request.context or {})
+    if request.use_persistent_memory:
+        ctx_payload["use_persistent_memory"] = True
+    return job_queue.enqueue(
+        owner_id=principal.owner_id,
+        prompt=request.prompt,
+        session_id=request.session_id,
+        context=ctx_payload,
+        max_attempts=request.max_attempts,
+        trace_id=request_id_var.get(),
+        idempotency_key=request.idempotency_key,
+        scopes=principal.scopes,
+        idempotent=request.idempotent,
+    )
+
+
 @app.post("/jobs", status_code=status.HTTP_202_ACCEPTED)
 def submit_job(
     request: JobCreateRequest,
@@ -600,15 +768,19 @@ def submit_job(
 ):
     """Enqueue an asynchronous background job preserving the caller's exact scopes (P0.1)."""
     _check_kill_switch()
+    ctx_payload = dict(request.context or {})
+    if request.use_persistent_memory:
+        ctx_payload["use_persistent_memory"] = True
     return job_queue.enqueue(
         owner_id=principal.owner_id,
         prompt=request.prompt,
         session_id=request.session_id,
-        context=request.context,
+        context=ctx_payload,
         max_attempts=request.max_attempts,
         trace_id=request_id_var.get(),
         idempotency_key=request.idempotency_key,
         scopes=principal.scopes,
+        idempotent=request.idempotent,
     )
 
 
@@ -638,10 +810,16 @@ def list_decision_records(
 @app.get("/runs/{run_id}/events/history")
 def get_run_event_history(
     run_id: str,
+    last_event_id: str | None = Query(default=None),
     principal: Principal = Depends(require_principal("tasks")),
 ):
     try:
-        return {"run_id": run_id, "events": execution_event_bus.get_history(principal.owner_id, run_id)}
+        return {
+            "run_id": run_id,
+            "events": execution_event_bus.get_history(
+                principal.owner_id, run_id, last_event_id=last_event_id
+            ),
+        }
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
@@ -649,15 +827,59 @@ def get_run_event_history(
 @app.get("/runs/{run_id}/events")
 async def stream_run_events(
     run_id: str,
+    request: Request,
+    last_event_id: str | None = Query(default=None),
     principal: Principal = Depends(require_principal("tasks")),
 ):
+    cursor = request.headers.get("last-event-id") or last_event_id
     try:
-        # Validate ownership upfront before starting stream
-        execution_event_bus.get_history(principal.owner_id, run_id)
+        execution_event_bus.verify_access(principal.owner_id, run_id)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     return StreamingResponse(
-        execution_event_bus.stream_sse(principal.owner_id, run_id),
+        execution_event_bus.stream_sse(principal.owner_id, run_id, last_event_id=cursor),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/jobs/{job_id}/events/history")
+def get_job_event_history(
+    job_id: str,
+    last_event_id: str | None = Query(default=None),
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    job = job_queue.get_job(principal.owner_id, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    try:
+        return {
+            "job_id": job_id,
+            "events": execution_event_bus.get_history(
+                principal.owner_id, job_id, last_event_id=last_event_id
+            ),
+        }
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@app.get("/jobs/{job_id}/events")
+async def stream_job_events(
+    job_id: str,
+    request: Request,
+    last_event_id: str | None = Query(default=None),
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    job = job_queue.get_job(principal.owner_id, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    cursor = request.headers.get("last-event-id") or last_event_id
+    try:
+        execution_event_bus.verify_access(principal.owner_id, job_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return StreamingResponse(
+        execution_event_bus.stream_sse(principal.owner_id, job_id, last_event_id=cursor),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -700,7 +922,7 @@ async def run_agency_workflow(
     request: AgencyRunRequest,
     principal: Principal = Depends(require_principal("chat")),
 ):
-    _check_kill_switch()
+    await asyncio.to_thread(_check_kill_switch)
     result = await asyncio.to_thread(
         agency_manager.run_agency,
         principal=principal,
@@ -840,7 +1062,7 @@ async def approve_task(
     body: ApprovalDecisionRequest,
     principal: Principal = Depends(require_principal("approvals")),
 ):
-    _check_kill_switch()
+    await asyncio.to_thread(_check_kill_switch)
     try:
         return await orchestrator.decide_approval_async(
             principal=principal,
@@ -947,6 +1169,8 @@ def save_user_memory(
         return {"success": True, "item": saved}
     except RuntimeError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/memory/scoped")
@@ -967,6 +1191,8 @@ def save_scoped_memory(
         return {"success": True, "item": saved}
     except RuntimeError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/memory/scoped")
@@ -1074,7 +1300,7 @@ async def self_improvement(
     request: SelfImprovementRequest,
     principal: Principal = Depends(require_principal("self_improvement")),
 ):
-    _check_kill_switch()
+    await asyncio.to_thread(_check_kill_switch)
     report = await self_improvement_engine.execute(
         request,
         owner_id=principal.owner_id,

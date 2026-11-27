@@ -58,13 +58,22 @@ class GatewaySettings:
         else:
             self.default_model: str = base_model
 
-        # Tiered local models for constrained 16 GB RAM / 2 GB VRAM workstations
+        # Tiered & role-specific local models (centralized; never hardcoded across modules)
         fast_raw = os.getenv("AI_OS_FAST_MODEL", base_model).strip()
         self.fast_model: str = fast_raw if fast_raw.startswith("ollama/") else f"ollama/{fast_raw}"
         reasoning_raw = os.getenv("AI_OS_REASONING_MODEL", base_model).strip()
         self.reasoning_model: str = (
             reasoning_raw if reasoning_raw.startswith("ollama/") else f"ollama/{reasoning_raw}"
         )
+        cls_raw = os.getenv("AI_OS_CLASSIFIER_MODEL", fast_raw).strip()
+        self.classifier_model: str = cls_raw if cls_raw.startswith("ollama/") else f"ollama/{cls_raw}"
+        plan_raw = os.getenv("AI_OS_PLANNER_MODEL", reasoning_raw).strip()
+        self.planner_model: str = plan_raw if plan_raw.startswith("ollama/") else f"ollama/{plan_raw}"
+        agent_raw = os.getenv("AI_OS_AGENT_MODEL", base_model).strip()
+        self.agent_model: str = agent_raw if agent_raw.startswith("ollama/") else f"ollama/{agent_raw}"
+        sum_raw = os.getenv("AI_OS_SUMMARIZER_MODEL", fast_raw).strip()
+        self.summarizer_model: str = sum_raw if sum_raw.startswith("ollama/") else f"ollama/{sum_raw}"
+        self.hybrid_intent_llm_enabled: bool = _env_bool("AI_OS_HYBRID_INTENT_LLM", default=False)
 
         self.gateway_host: str = os.getenv("GATEWAY_HOST", "127.0.0.1")
         self.gateway_port: int = _env_int("GATEWAY_PORT", 8000, minimum=1, maximum=65535)
@@ -122,6 +131,13 @@ class GatewaySettings:
         )
         self.max_output_tokens: int = _env_int("AI_OS_MAX_OUTPUT_TOKENS", 1024, minimum=64, maximum=8192)
         self.max_plan_steps: int = _env_int("AI_OS_MAX_PLAN_STEPS", 8, minimum=1, maximum=20)
+        self.max_plan_depth: int = _env_int("AI_OS_MAX_PLAN_DEPTH", 6, minimum=1, maximum=12)
+        self.max_concurrent_steps: int = _env_int(
+            "AI_OS_MAX_CONCURRENT_STEPS",
+            max(1, self.max_agent_concurrency),
+            minimum=1,
+            maximum=8,
+        )
         self.max_task_timeout_seconds: float = _env_float(
             "AI_OS_MAX_TASK_TIMEOUT", 300.0, minimum=5.0
         )

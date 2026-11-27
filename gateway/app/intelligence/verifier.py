@@ -210,5 +210,71 @@ class VerificationEngine:
             defects=defects,
         )
 
+    @staticmethod
+    def verify_step_outcome(
+        *,
+        step_id: str,
+        service_name: str,
+        result: dict[str, Any] | None,
+        workspace_root: Path | None = None,
+    ) -> VerificationReport:
+        """Independently verify an orchestrated step result rather than trusting `success=True` blindly."""
+        checks: list[dict[str, Any]] = []
+        defects: list[str] = []
+
+        if not isinstance(result, dict):
+            return VerificationReport(
+                target_type="step",
+                agent_reported_success=False,
+                tool_reported_success=False,
+                independently_verified=False,
+                checks=[{"check": "result_dict", "passed": False, "step_id": step_id}],
+                defects=[f"Step '{step_id}' ({service_name}) returned non-dict result."],
+            )
+
+        agent_ok = bool(result.get("success"))
+        checks.append({"check": "agent_reported_success", "passed": agent_ok, "step_id": step_id, "service": service_name})
+        if not agent_ok:
+            defects.append(f"Step '{step_id}' ({service_name}) reported failure: {result.get('error') or result.get('message') or 'unknown'}")
+
+        status_code = result.get("status_code")
+        http_ok = status_code is None or (isinstance(status_code, int) and 200 <= status_code < 400)
+        checks.append({"check": "http_status_ok", "passed": http_ok, "status_code": status_code})
+        if not http_ok:
+            defects.append(f"Step '{step_id}' ({service_name}) returned error HTTP status {status_code}.")
+
+        data = result.get("data")
+        non_empty_data = data is not None and data != "" and data != [] and data != {}
+        inner_failed = isinstance(data, dict) and str(data.get("status", "")).lower() in {"failed", "error", "rejected"}
+        if isinstance(data, dict) and set(data.keys()) == {"result"} and data.get("result") in (None, "", [], {}):
+            non_empty_data = False
+        tool_ok = agent_ok and http_ok and non_empty_data and not inner_failed
+        checks.append({"check": "substantive_non_failed_payload", "passed": non_empty_data and not inner_failed})
+        if not non_empty_data:
+            defects.append(f"Step '{step_id}' ({service_name}) produced empty or null payload.")
+        if inner_failed:
+            defects.append(f"Step '{step_id}' ({service_name}) payload status indicates failure: {data.get('status')}.")
+
+        # Independently verify claimed artifact files exist on disk when paths are reported
+        if isinstance(data, dict) and isinstance(data.get("artifacts"), list):
+            for raw_art in data["artifacts"]:
+                if isinstance(raw_art, str) and raw_art.strip():
+                    art_path = Path(raw_art)
+                    if not art_path.is_absolute() and workspace_root is not None:
+                        art_path = (workspace_root / art_path).resolve()
+                    exists = art_path.is_file()
+                    checks.append({"check": "claimed_artifact_exists", "passed": exists, "path": raw_art})
+                    if not exists:
+                        defects.append(f"Step '{step_id}' claimed artifact '{raw_art}' does not exist on disk.")
+
+        return VerificationReport(
+            target_type="step",
+            agent_reported_success=agent_ok,
+            tool_reported_success=tool_ok,
+            independently_verified=(len(defects) == 0),
+            checks=checks,
+            defects=defects,
+        )
+
 
 verification_engine = VerificationEngine()

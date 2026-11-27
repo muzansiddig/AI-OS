@@ -205,6 +205,9 @@ class Client:
             }
         call_ok = False
         duration_ms = 0.0
+        prompt_tokens = 0
+        completion_tokens = 0
+        error_class: str | None = None
         try:
             http = self._get_client()
             resp = await http.post(url, json=payload, timeout=eff_timeout)
@@ -212,21 +215,36 @@ class Client:
             if resp.status_code == 200:
                 body = resp.json()
                 text = (body.get("message") or {}).get("content", "").strip()
+                prompt_tokens = int(body.get("prompt_eval_count") or 0)
+                completion_tokens = int(body.get("eval_count") or 0)
                 call_ok = True
                 return {
                     "success": True,
                     "response": text,
                     "model": settings.default_model,
                     "duration_ms": duration_ms,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
                 }
+            error_class = "rate_limit" if resp.status_code == 429 else "http_error"
             return {
                 "success": False,
                 "error": f"ollama_http_{resp.status_code}",
                 "message": f"Local Ollama returned HTTP {resp.status_code}",
                 "duration_ms": duration_ms,
             }
-        except (httpx.ConnectError, httpx.TimeoutException):
+        except httpx.TimeoutException:
             duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            error_class = "timeout"
+            return {
+                "success": False,
+                "error": "ollama_unavailable",
+                "message": "Local Ollama request timed out at " + settings.ollama_base_url,
+                "duration_ms": duration_ms,
+            }
+        except httpx.ConnectError:
+            duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            error_class = "unavailable"
             return {
                 "success": False,
                 "error": "ollama_unavailable",
@@ -235,6 +253,7 @@ class Client:
             }
         except Exception as exc:
             duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            error_class = "client_error"
             return {
                 "success": False,
                 "error": "ollama_client_error",
@@ -242,7 +261,13 @@ class Client:
                 "duration_ms": duration_ms,
             }
         finally:
-            model_scheduler.release_slot(duration_ms=duration_ms, succeeded=call_ok)
+            model_scheduler.release_slot(
+                duration_ms=duration_ms,
+                succeeded=call_ok,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                error_class=error_class,
+            )
 
     async def check_ollama_health(self) -> dict[str, Any]:
         url = f"{settings.ollama_base_url}/api/tags"

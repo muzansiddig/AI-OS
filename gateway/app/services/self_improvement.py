@@ -675,7 +675,12 @@ class SelfImprovementEngine:
 
     @staticmethod
     async def _dispatch_openhands(payload: dict) -> dict:
-        return await dispatcher.dispatch("openhands", payload, timeout=300.0)
+        return await dispatcher.dispatch(
+            "openhands",
+            payload,
+            timeout=300.0,
+            owner_id=str(payload.get("owner_id") or "self_improvement"),
+        )
 
     @staticmethod
     def _service_succeeded(result: dict) -> bool:

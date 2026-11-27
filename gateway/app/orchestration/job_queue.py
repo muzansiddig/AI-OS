@@ -1,13 +1,15 @@
-"""Durable local-first Async Job Queue, Background Worker, Exponential Backoff, and Dead-Letter Queue.
+"""Durable local-first Async Job Queue, Background Worker, Atomic Claiming, Lease Recovery, Exponential Backoff, and Dead-Letter Queue.
 
-Implements Phase 3 reliability without requiring an external Redis daemon on 16 GB Windows machines,
-while keeping a clean queue interface so a Redis/PostgreSQL backend can be plugged in later.
+Implements Workstream A durability and concurrency guarantees on SQLite WAL without requiring
+an external Redis broker on local 16 GB workstations, while enforcing strict state transitions.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import random
+import sqlite3
 import threading
 import time
 import uuid
@@ -15,6 +17,8 @@ from enum import Enum
 from typing import Any, Callable, Iterable
 
 from app.memory.session import OwnershipError
+from app.observability.event_bus import ExecutionEventBus, execution_event_bus
+from app.observability.metrics import metrics
 from app.storage.database import Database, db as default_db
 
 
@@ -30,34 +34,97 @@ class JobState(str, Enum):
     CANCELLED = "CANCELLED"
 
 
+VALID_JOB_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
+    JobState.QUEUED: frozenset({JobState.RUNNING, JobState.CANCELLED}),
+    JobState.RETRY_SCHEDULED: frozenset({JobState.RUNNING, JobState.CANCELLED}),
+    JobState.RUNNING: frozenset(
+        {
+            JobState.COMPLETED,
+            JobState.WAITING_FOR_APPROVAL,
+            JobState.RETRY_SCHEDULED,
+            JobState.FAILED,
+            JobState.DEAD_LETTER,
+            JobState.CANCELLED,
+            JobState.INTERRUPTED_NEEDS_REVIEW,
+        }
+    ),
+    JobState.WAITING_FOR_APPROVAL: frozenset(
+        {JobState.QUEUED, JobState.RUNNING, JobState.COMPLETED, JobState.FAILED, JobState.CANCELLED}
+    ),
+    JobState.INTERRUPTED_NEEDS_REVIEW: frozenset({JobState.QUEUED, JobState.CANCELLED}),
+    JobState.COMPLETED: frozenset(),
+    JobState.FAILED: frozenset(),
+    JobState.DEAD_LETTER: frozenset(),
+    JobState.CANCELLED: frozenset(),
+}
+
+TERMINAL_JOB_STATES = frozenset({JobState.COMPLETED, JobState.FAILED, JobState.DEAD_LETTER, JobState.CANCELLED})
+
 JobExecutorFn = Callable[[dict[str, Any]], dict[str, Any]]
 
 
 class JobQueueManager:
-    """SQLite-backed durable job queue with exponential backoff retries, cancellation, and DLQ."""
+    """SQLite-backed durable job queue with atomic claiming, lease expiration, retries, cancellation, DLQ, and durable events."""
 
     def __init__(
         self,
         database: Database | None = None,
         *,
+        event_bus: ExecutionEventBus | None = None,
         base_backoff_seconds: float = 1.0,
         max_backoff_seconds: float = 60.0,
         poll_interval_seconds: float = 0.25,
+        default_lease_seconds: float = 300.0,
+        worker_id: str | None = None,
     ) -> None:
         self._db = database or default_db
+        if event_bus is not None:
+            self._event_bus = event_bus
+        elif database is None or database is default_db:
+            self._event_bus = execution_event_bus
+        else:
+            self._event_bus = ExecutionEventBus(database=self._db)
         self.base_backoff_seconds = max(0.01, base_backoff_seconds)
         self.max_backoff_seconds = max(self.base_backoff_seconds, max_backoff_seconds)
         self.poll_interval_seconds = max(0.05, poll_interval_seconds)
+        self.default_lease_seconds = max(1.0, float(default_lease_seconds))
+        self.worker_id = worker_id or f"worker_{os.getpid()}_{uuid.uuid4().hex[:6]}"
         self._stop_event = threading.Event()
         self._worker_thread: threading.Thread | None = None
         self._executor: JobExecutorFn | None = None
         self._lock = threading.Lock()
 
+    def _emit(
+        self,
+        job_id: str,
+        owner_id: str,
+        event_type: str,
+        *,
+        status: str = "info",
+        stage: str = "lifecycle",
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            self._event_bus.emit(
+                run_id=job_id,
+                owner_id=owner_id,
+                stage=stage,
+                event_type=event_type,
+                status=status,
+                payload=payload or {},
+                stream_type="job",
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def can_transition(current: JobState, target: JobState) -> bool:
+        return current == target or target in VALID_JOB_TRANSITIONS.get(current, frozenset())
+
     def compute_backoff(self, attempt: int, *, use_jitter: bool = False) -> float:
         """Exponential backoff: base * 2^(attempt-1), capped at max_backoff_seconds (optional bounded jitter)."""
         delay = min(self.max_backoff_seconds, self.base_backoff_seconds * (2 ** max(0, attempt - 1)))
         if use_jitter:
-            # Bounded +/-15% decorrelation jitter (prevents thundering herd while keeping retry window predictable)
             delay = min(self.max_backoff_seconds, random.uniform(delay * 0.85, delay * 1.15))
         return round(delay, 3)
 
@@ -75,134 +142,215 @@ class JobQueueManager:
         idempotent: bool = True,
     ) -> dict[str, Any]:
         clean_idem = (idempotency_key or "").strip()[:128] or None
-        if clean_idem:
-            with self._db.connection() as conn:
-                existing = conn.execute(
-                    "SELECT * FROM jobs WHERE owner_id = ? AND idempotency_key = ?",
-                    (owner_id, clean_idem),
-                ).fetchone()
-            if existing is not None:
-                rec = self._row_to_job(existing)
-                rec["deduplicated"] = True
-                return rec
-
         job_id = f"job_{uuid.uuid4().hex[:14]}"
         tid = trace_id or f"tr_{uuid.uuid4().hex[:16]}"
         now = time.time()
         bounded_attempts = max(1, min(int(max_attempts), 5))
         clean_scopes = sorted({str(s).strip() for s in (scopes or []) if str(s).strip()})
-        with self._db.connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO jobs (
-                    job_id, owner_id, session_id, trace_id, prompt, context_json,
-                    state, attempts, max_attempts, next_run_at, idempotency_key,
-                    scopes_json, idempotent, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    job_id,
-                    owner_id,
-                    session_id,
-                    tid,
-                    prompt,
-                    json.dumps(context or {}, ensure_ascii=False, default=str),
-                    JobState.QUEUED.value,
-                    bounded_attempts,
-                    now,
-                    clean_idem,
-                    json.dumps(clean_scopes, ensure_ascii=False),
-                    1 if idempotent else 0,
-                    now,
-                    now,
-                ),
-            )
+
+        try:
+            with self._db.write_transaction() as conn:
+                if clean_idem:
+                    existing = conn.execute(
+                        "SELECT * FROM jobs WHERE owner_id = ? AND idempotency_key = ?",
+                        (owner_id, clean_idem),
+                    ).fetchone()
+                    if existing is not None:
+                        rec = self._row_to_job(existing)
+                        rec["deduplicated"] = True
+                        return rec
+
+                conn.execute(
+                    """
+                    INSERT INTO jobs (
+                        job_id, owner_id, session_id, trace_id, prompt, context_json,
+                        state, attempts, max_attempts, next_run_at, idempotency_key,
+                        scopes_json, idempotent, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        owner_id,
+                        session_id,
+                        tid,
+                        prompt,
+                        json.dumps(context or {}, ensure_ascii=False, default=str),
+                        JobState.QUEUED.value,
+                        bounded_attempts,
+                        now,
+                        clean_idem,
+                        json.dumps(clean_scopes, ensure_ascii=False),
+                        1 if idempotent else 0,
+                        now,
+                        now,
+                    ),
+                )
+        except sqlite3.IntegrityError:
+            if clean_idem:
+                with self._db.connection() as conn:
+                    existing = conn.execute(
+                        "SELECT * FROM jobs WHERE owner_id = ? AND idempotency_key = ?",
+                        (owner_id, clean_idem),
+                    ).fetchone()
+                if existing is not None:
+                    rec = self._row_to_job(existing)
+                    rec["deduplicated"] = True
+                    return rec
+            raise
+
         self._db.record_audit("job_enqueued", "queued", owner_id=owner_id, request_id=tid, resource=job_id)
+        self._emit(
+            job_id,
+            owner_id,
+            "job_queued",
+            status="queued",
+            payload={"max_attempts": bounded_attempts, "idempotent": idempotent, "trace_id": tid},
+        )
         rec = self.get_job(owner_id, job_id)  # type: ignore[assignment]
         assert rec is not None
         rec["deduplicated"] = False
         return rec
 
-    def recover_interrupted_jobs(self, now: float | None = None) -> dict[str, list[str]]:
-        """Deterministically recover jobs orphaned in RUNNING state after a Gateway crash or restart.
-
-        - Non-idempotent jobs (`idempotent == False`): NEVER blindly re-executed; marked INTERRUPTED_NEEDS_REVIEW.
-        - Idempotent jobs with attempts < max_attempts: re-scheduled as RETRY_SCHEDULED immediately.
-        - Exhausted attempts: moved cleanly to DEAD_LETTER.
-        """
+    def _recover_running_rows(
+        self,
+        *,
+        only_expired: bool,
+        now: float | None = None,
+    ) -> dict[str, list[str]]:
         ts = now if now is not None else time.time()
         requeued: list[str] = []
         dead_lettered: list[str] = []
         needs_review: list[str] = []
+        audit_events: list[tuple[str, str, str, str, str, dict[str, Any]]] = []
+        bus_events: list[tuple[str, str, str, str, dict[str, Any]]] = []
 
-        with self._db.connection() as conn:
-            orphans = conn.execute(
-                "SELECT * FROM jobs WHERE state = ?",
-                (JobState.RUNNING.value,),
-            ).fetchall()
+        with self._db.write_transaction() as conn:
+            if only_expired:
+                orphans = conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE state = ? AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?
+                    """,
+                    (JobState.RUNNING.value, ts),
+                ).fetchall()
+            else:
+                orphans = conn.execute(
+                    "SELECT * FROM jobs WHERE state = ?",
+                    (JobState.RUNNING.value,),
+                ).fetchall()
 
-        for row in orphans:
-            job = self._row_to_job(row)
-            jid = job["job_id"]
-            if not job.get("idempotent", True):
-                with self._db.connection() as conn:
-                    conn.execute(
+            reason_prefix = "Job lease expired before completion" if only_expired else "Interrupted by process restart"
+
+            for row in orphans:
+                job = self._row_to_job(row)
+                jid = job["job_id"]
+                if not job.get("idempotent", True):
+                    cur = conn.execute(
                         """
-                        UPDATE jobs SET state = ?, error = ?, updated_at = ?
+                        UPDATE jobs
+                        SET state = ?, error = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ?
                         WHERE job_id = ? AND state = ?
                         """,
                         (
                             JobState.INTERRUPTED_NEEDS_REVIEW.value,
-                            "Non-idempotent job interrupted by restart; manual review required before re-running.",
+                            f"Non-idempotent job ({reason_prefix.lower()}); manual review required before re-running.",
                             ts,
                             jid,
                             JobState.RUNNING.value,
                         ),
                     )
-                self._db.record_audit(
-                    "job_recovered_needs_review",
-                    "interrupted_needs_review",
-                    owner_id=job["owner_id"],
-                    request_id=job["trace_id"],
-                    resource=jid,
-                )
-                needs_review.append(jid)
-                continue
-            if int(job["attempts"]) < int(job["max_attempts"]):
-                with self._db.connection() as conn:
-                    conn.execute(
+                    if cur.rowcount == 1:
+                        needs_review.append(jid)
+                        audit_events.append(
+                            ("job_recovered_needs_review", "interrupted_needs_review", job["owner_id"], job["trace_id"], jid, {"only_expired": only_expired})
+                        )
+                        bus_events.append(
+                            (jid, job["owner_id"], "job_interrupted", "needs_review", {"reason": reason_prefix})
+                        )
+                    continue
+
+                if int(job["attempts"]) < int(job["max_attempts"]):
+                    cur = conn.execute(
                         """
-                        UPDATE jobs SET state = ?, error = ?, next_run_at = ?, updated_at = ?
+                        UPDATE jobs
+                        SET state = ?, error = ?, next_run_at = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ?
                         WHERE job_id = ? AND state = ?
                         """,
                         (
                             JobState.RETRY_SCHEDULED.value,
-                            "Recovered after process restart; re-scheduled for execution.",
+                            f"{reason_prefix}; re-scheduled for execution.",
                             ts,
                             ts,
                             jid,
                             JobState.RUNNING.value,
                         ),
                     )
-                self._db.record_audit(
-                    "job_recovered_after_restart",
-                    "retry_scheduled",
-                    owner_id=job["owner_id"],
-                    request_id=job["trace_id"],
-                    resource=jid,
-                    details={"attempts": job["attempts"], "max_attempts": job["max_attempts"]},
-                )
-                requeued.append(jid)
-            else:
-                self._handle_failure(
-                    job,
-                    "Interrupted by process restart after exhausting maximum attempts.",
-                    retryable=False,
-                    now=ts,
-                )
-                dead_lettered.append(jid)
+                    if cur.rowcount == 1:
+                        requeued.append(jid)
+                        audit_events.append(
+                            (
+                                "job_recovered_after_restart" if not only_expired else "job_lease_reclaimed",
+                                "retry_scheduled",
+                                job["owner_id"],
+                                job["trace_id"],
+                                jid,
+                                {"attempts": job["attempts"], "max_attempts": job["max_attempts"]},
+                            )
+                        )
+                        bus_events.append(
+                            (jid, job["owner_id"], "job_retry_scheduled", "retry_scheduled", {"reason": reason_prefix, "attempt": job["attempts"]})
+                        )
+                else:
+                    dlq_id = f"dlq_{uuid.uuid4().hex[:14]}"
+                    err_msg = f"{reason_prefix} after exhausting maximum attempts."
+                    cur = conn.execute(
+                        """
+                        UPDATE jobs
+                        SET state = ?, error = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ?
+                        WHERE job_id = ? AND state = ?
+                        """,
+                        (JobState.DEAD_LETTER.value, err_msg, ts, ts, jid, JobState.RUNNING.value),
+                    )
+                    if cur.rowcount == 1:
+                        conn.execute(
+                            """
+                            INSERT INTO dead_letter_jobs (
+                                dlq_id, job_id, owner_id, prompt, attempts, final_error, payload_json, failed_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                dlq_id,
+                                jid,
+                                job["owner_id"],
+                                job["prompt"],
+                                int(job["attempts"]),
+                                err_msg,
+                                json.dumps(job.get("context", {}), ensure_ascii=False, default=str),
+                                ts,
+                            ),
+                        )
+                        dead_lettered.append(jid)
+                        audit_events.append(
+                            ("job_dead_lettered", "dead_letter", job["owner_id"], job["trace_id"], jid, {"dlq_id": dlq_id, "attempts": job["attempts"]})
+                        )
+                        bus_events.append(
+                            (jid, job["owner_id"], "job_dead_lettered", "dead_letter", {"dlq_id": dlq_id, "error": err_msg})
+                        )
+
+        for ev_type, outcome, owner, tid, jid, details in audit_events:
+            self._db.record_audit(ev_type, outcome, owner_id=owner, request_id=tid, resource=jid, details=details)
+        for jid, owner, ev_type, st, payload in bus_events:
+            self._emit(jid, owner, ev_type, status=st, payload=payload)
 
         return {"requeued": requeued, "dead_lettered": dead_lettered, "needs_review": needs_review}
+
+    def recover_interrupted_jobs(self, now: float | None = None) -> dict[str, list[str]]:
+        """Deterministically recover all jobs orphaned in RUNNING state after a Gateway crash or restart."""
+        return self._recover_running_rows(only_expired=False, now=now)
+
+    def reclaim_expired_leases(self, now: float | None = None) -> dict[str, list[str]]:
+        """Reclaim RUNNING jobs whose worker lease has expired without requiring a process restart."""
+        return self._recover_running_rows(only_expired=True, now=now)
 
     def get_job(self, owner_id: str, job_id: str) -> dict[str, Any] | None:
         with self._db.connection() as conn:
@@ -244,24 +392,46 @@ class JobQueueManager:
         ]
 
     def cancel_job(self, owner_id: str, job_id: str) -> dict[str, Any]:
-        job = self.get_job(owner_id, job_id)
-        if job is None:
-            raise KeyError(f"Job '{job_id}' not found.")
-        if job["state"] in {JobState.COMPLETED.value, JobState.DEAD_LETTER.value, JobState.CANCELLED.value}:
-            return job
         now = time.time()
-        with self._db.connection() as conn:
-            conn.execute(
-                "UPDATE jobs SET state = ?, error = ?, updated_at = ?, completed_at = ? WHERE job_id = ?",
+        cancelled_now = False
+        with self._db.write_transaction() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Job '{job_id}' not found.")
+            if row["owner_id"] != owner_id:
+                raise OwnershipError("Job belongs to a different principal.")
+            current_state = JobState(row["state"])
+            if current_state in TERMINAL_JOB_STATES:
+                return self._row_to_job(row)
+            cur = conn.execute(
+                """
+                UPDATE jobs
+                SET state = ?, error = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ?
+                WHERE job_id = ? AND state NOT IN ('COMPLETED', 'FAILED', 'DEAD_LETTER', 'CANCELLED')
+                """,
                 (JobState.CANCELLED.value, "Cancelled by user.", now, now, job_id),
             )
-        self._db.record_audit("job_cancelled", "cancelled", owner_id=owner_id, resource=job_id)
-        return self.get_job(owner_id, job_id)  # type: ignore[return-value]
+            cancelled_now = cur.rowcount == 1
+            updated = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if cancelled_now:
+            metrics.record_job_cancellation()
+            self._db.record_audit("job_cancelled", "cancelled", owner_id=owner_id, resource=job_id)
+            self._emit(job_id, owner_id, "job_cancelled", status="cancelled", payload={"reason": "Cancelled by user."})
+        return self._row_to_job(updated)
 
-    def claim_next_due_job(self, now: float | None = None) -> dict[str, Any] | None:
-        """Atomically claim the next QUEUED or RETRY_SCHEDULED job whose next_run_at <= now."""
+    def claim_next_due_job(
+        self,
+        now: float | None = None,
+        *,
+        worker_id: str | None = None,
+        lease_seconds: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically claim the next due QUEUED/RETRY_SCHEDULED job under BEGIN IMMEDIATE with worker lease."""
         ts = now if now is not None else time.time()
-        with self._db.connection() as conn:
+        wid = worker_id or self.worker_id
+        lease_until = ts + (lease_seconds if lease_seconds is not None else self.default_lease_seconds)
+
+        with self._db.write_transaction() as conn:
             row = conn.execute(
                 """
                 SELECT * FROM jobs
@@ -274,30 +444,55 @@ class JobQueueManager:
             if row is None:
                 return None
             new_attempts = int(row["attempts"]) + 1
-            conn.execute(
+            cur = conn.execute(
                 """
-                UPDATE jobs SET state = ?, attempts = ?, started_at = COALESCE(started_at, ?), updated_at = ?
-                WHERE job_id = ?
+                UPDATE jobs
+                SET state = ?, attempts = ?, worker_id = ?, lease_expires_at = ?,
+                    started_at = COALESCE(started_at, ?), updated_at = ?
+                WHERE job_id = ? AND state IN ('QUEUED', 'RETRY_SCHEDULED')
                 """,
-                (JobState.RUNNING.value, new_attempts, ts, ts, row["job_id"]),
+                (JobState.RUNNING.value, new_attempts, wid, lease_until, ts, ts, row["job_id"]),
             )
+            if cur.rowcount != 1:
+                return None
             claimed = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (row["job_id"],)).fetchone()
-            return self._row_to_job(claimed)
+            job = self._row_to_job(claimed)
+
+        self._emit(
+            job["job_id"],
+            job["owner_id"],
+            "job_started",
+            status="running",
+            payload={"attempt": job["attempts"], "worker_id": wid, "lease_expires_at": lease_until},
+        )
+        return job
+
+    def renew_lease(self, job_id: str, *, worker_id: str | None = None, lease_seconds: float | None = None, now: float | None = None) -> bool:
+        """Extend the lease for a RUNNING job owned by `worker_id`."""
+        ts = now if now is not None else time.time()
+        wid = worker_id or self.worker_id
+        lease_until = ts + (lease_seconds if lease_seconds is not None else self.default_lease_seconds)
+        with self._db.write_transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE jobs SET lease_expires_at = ?, updated_at = ?
+                WHERE job_id = ? AND state = ? AND worker_id = ?
+                """,
+                (lease_until, ts, job_id, JobState.RUNNING.value, wid),
+            )
+            return cur.rowcount == 1
 
     def process_one(self, executor: JobExecutorFn, now: float | None = None) -> dict[str, Any] | None:
-        """Claim and execute a single due job with retry/exponential backoff and DLQ handoff."""
+        """Claim and execute a single due job with atomic state guards, retry/backoff, and DLQ handoff."""
         job = self.claim_next_due_job(now=now)
         if job is None:
             return None
 
         job_id = job["job_id"]
         owner_id = job["owner_id"]
-        attempt = job["attempts"]
-        max_attempts = job["max_attempts"]
 
         try:
             outcome = executor(job)
-            # Check if job was cancelled mid-flight
             latest = self.get_job(owner_id, job_id)
             if latest and latest["state"] == JobState.CANCELLED.value:
                 return latest
@@ -305,19 +500,35 @@ class JobQueueManager:
             task_state = str(outcome.get("state", "COMPLETED"))
             retryable = bool(outcome.get("retryable", False))
             if task_state == "WAITING_FOR_APPROVAL":
-                self._finish_job(
+                updated = self._finish_job(
                     job_id,
                     JobState.WAITING_FOR_APPROVAL,
                     task_id=outcome.get("task_id"),
                     result=outcome,
                 )
+                if updated:
+                    self._emit(
+                        job_id,
+                        owner_id,
+                        "job_waiting_approval",
+                        status="waiting_for_approval",
+                        payload={"task_id": outcome.get("task_id")},
+                    )
             elif task_state == "COMPLETED" or outcome.get("success") is True:
-                self._finish_job(
+                updated = self._finish_job(
                     job_id,
                     JobState.COMPLETED,
                     task_id=outcome.get("task_id"),
                     result=outcome,
                 )
+                if updated:
+                    self._emit(
+                        job_id,
+                        owner_id,
+                        "job_completed",
+                        status="completed",
+                        payload={"task_id": outcome.get("task_id")},
+                    )
             else:
                 err_msg = str(outcome.get("error") or outcome.get("response") or "Job execution failed.")
                 self._handle_failure(job, err_msg, retryable=retryable, now=now)
@@ -334,15 +545,18 @@ class JobQueueManager:
         task_id: str | None = None,
         result: dict[str, Any] | None = None,
         error: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """Atomically transition RUNNING -> target state; returns False if job was concurrently cancelled."""
         now = time.time()
         done_ts = now if state in {JobState.COMPLETED, JobState.FAILED, JobState.DEAD_LETTER} else None
-        with self._db.connection() as conn:
-            conn.execute(
+        with self._db.write_transaction() as conn:
+            cur = conn.execute(
                 """
-                UPDATE jobs SET state = ?, task_id = COALESCE(?, task_id),
-                    result_json = ?, error = ?, updated_at = ?, completed_at = COALESCE(?, completed_at)
-                WHERE job_id = ?
+                UPDATE jobs
+                SET state = ?, task_id = COALESCE(?, task_id),
+                    result_json = ?, error = ?, worker_id = NULL, lease_expires_at = NULL,
+                    updated_at = ?, completed_at = COALESCE(?, completed_at)
+                WHERE job_id = ? AND state = ?
                 """,
                 (
                     state.value,
@@ -352,8 +566,10 @@ class JobQueueManager:
                     now,
                     done_ts,
                     job_id,
+                    JobState.RUNNING.value,
                 ),
             )
+            return cur.rowcount == 1
 
     def _handle_failure(
         self,
@@ -370,14 +586,18 @@ class JobQueueManager:
 
         if retryable and attempt < max_attempts:
             delay = self.compute_backoff(attempt)
-            with self._db.connection() as conn:
-                conn.execute(
+            with self._db.write_transaction() as conn:
+                cur = conn.execute(
                     """
-                    UPDATE jobs SET state = ?, error = ?, next_run_at = ?, updated_at = ?
-                    WHERE job_id = ?
+                    UPDATE jobs
+                    SET state = ?, error = ?, next_run_at = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ?
+                    WHERE job_id = ? AND state = ?
                     """,
-                    (JobState.RETRY_SCHEDULED.value, error_message, ts + delay, ts, job_id),
+                    (JobState.RETRY_SCHEDULED.value, error_message, ts + delay, ts, job_id, JobState.RUNNING.value),
                 )
+                if cur.rowcount != 1:
+                    return
+            metrics.record_job_retry("retryable_job_failure")
             self._db.record_audit(
                 "job_retry_scheduled",
                 "retry_scheduled",
@@ -386,18 +606,28 @@ class JobQueueManager:
                 resource=job_id,
                 details={"attempt": attempt, "backoff_seconds": delay, "error": error_message[:200]},
             )
+            self._emit(
+                job_id,
+                job["owner_id"],
+                "job_retry_scheduled",
+                status="retry_scheduled",
+                payload={"attempt": attempt, "backoff_seconds": delay, "error": error_message[:200]},
+            )
             return
 
         # Exhausted retries or non-retryable failure -> move to Dead-Letter Queue (DLQ)
         dlq_id = f"dlq_{uuid.uuid4().hex[:14]}"
-        with self._db.connection() as conn:
-            conn.execute(
+        with self._db.write_transaction() as conn:
+            cur = conn.execute(
                 """
-                UPDATE jobs SET state = ?, error = ?, updated_at = ?, completed_at = ?
-                WHERE job_id = ?
+                UPDATE jobs
+                SET state = ?, error = ?, worker_id = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ?
+                WHERE job_id = ? AND state = ?
                 """,
-                (JobState.DEAD_LETTER.value, error_message, ts, ts, job_id),
+                (JobState.DEAD_LETTER.value, error_message, ts, ts, job_id, JobState.RUNNING.value),
             )
+            if cur.rowcount != 1:
+                return
             conn.execute(
                 """
                 INSERT INTO dead_letter_jobs (
@@ -422,6 +652,13 @@ class JobQueueManager:
             request_id=job["trace_id"],
             resource=job_id,
             details={"dlq_id": dlq_id, "attempts": attempt, "error": error_message[:200]},
+        )
+        self._emit(
+            job_id,
+            job["owner_id"],
+            "job_dead_lettered",
+            status="dead_letter",
+            payload={"dlq_id": dlq_id, "attempts": attempt, "error": error_message[:200]},
         )
 
     def start_worker(self, executor: JobExecutorFn) -> None:
@@ -448,8 +685,17 @@ class JobQueueManager:
             t.join(timeout=timeout)
 
     def _worker_loop(self) -> None:
+        last_lease_sweep = 0.0
+        last_retention_purge = 0.0
         while not self._stop_event.is_set():
             try:
+                now = time.time()
+                if now - last_lease_sweep >= 5.0:
+                    self.reclaim_expired_leases(now=now)
+                    last_lease_sweep = now
+                if now - last_retention_purge >= 60.0:
+                    self._db.purge_expired(now=now)
+                    last_retention_purge = now
                 if self._executor is not None:
                     processed = self.process_one(self._executor)
                     if processed is not None:
@@ -468,6 +714,7 @@ class JobQueueManager:
 
     @staticmethod
     def _row_to_job(row) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "job_id": row["job_id"],
             "owner_id": row["owner_id"],
@@ -479,9 +726,11 @@ class JobQueueManager:
             "attempts": row["attempts"],
             "max_attempts": row["max_attempts"],
             "next_run_at": row["next_run_at"],
-            "idempotency_key": row["idempotency_key"] if "idempotency_key" in row.keys() else None,
-            "scopes": json.loads(row["scopes_json"] or "[]") if "scopes_json" in row.keys() else [],
-            "idempotent": bool(row["idempotent"]) if "idempotent" in row.keys() else True,
+            "idempotency_key": row["idempotency_key"] if "idempotency_key" in keys else None,
+            "scopes": json.loads(row["scopes_json"] or "[]") if "scopes_json" in keys else [],
+            "idempotent": bool(row["idempotent"]) if "idempotent" in keys else True,
+            "worker_id": row["worker_id"] if "worker_id" in keys else None,
+            "lease_expires_at": row["lease_expires_at"] if "lease_expires_at" in keys else None,
             "task_id": row["task_id"],
             "result": json.loads(row["result_json"]) if row["result_json"] else None,
             "error": row["error"],

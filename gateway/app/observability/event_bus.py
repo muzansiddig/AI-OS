@@ -1,4 +1,4 @@
-"""Canonical ExecutionEvent Bus supporting owner-isolated event history and SSE live streaming."""
+"""Canonical ExecutionEvent Bus supporting durable SQLite persistence, Last-Event-ID replay, owner isolation, and SSE streaming."""
 
 from __future__ import annotations
 
@@ -10,6 +10,20 @@ import uuid
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
+
+from app.storage.database import Database, db as default_db
+
+TERMINAL_EVENT_TYPES = frozenset(
+    {
+        "run_completed",
+        "run_failed",
+        "run_cancelled",
+        "job_completed",
+        "job_failed",
+        "job_dead_lettered",
+        "job_cancelled",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -23,11 +37,15 @@ class ExecutionEvent:
     timestamp: float
     agent_id: str | None = None
     payload: dict[str, Any] = field(default_factory=dict)
+    seq: int | None = None
+    stream_type: str = "run"
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "seq": self.seq,
             "event_id": self.event_id,
             "run_id": self.run_id,
+            "stream_type": self.stream_type,
             "owner_id": self.owner_id,
             "stage": self.stage,
             "event_type": self.event_type,
@@ -38,13 +56,24 @@ class ExecutionEvent:
         }
 
     def to_sse(self) -> str:
-        return f"id: {self.event_id}\nevent: {self.event_type}\ndata: {json.dumps(self.to_dict(), ensure_ascii=False, default=str)}\n\n"
+        return (
+            f"id: {self.event_id}\n"
+            f"event: {self.event_type}\n"
+            f"data: {json.dumps(self.to_dict(), ensure_ascii=False, default=str)}\n\n"
+        )
 
 
 class ExecutionEventBus:
-    """Thread-safe bounded event history + async subscriber fan-out for SSE streaming."""
+    """Thread-safe durable event bus with SQLite persistence, Last-Event-ID replay, zero-drop SSE subscribe, and DB ownership checks."""
 
-    def __init__(self, *, max_events_per_run: int = 200, max_tracked_runs: int = 100) -> None:
+    def __init__(
+        self,
+        *,
+        database: Database | None = None,
+        max_events_per_run: int = 200,
+        max_tracked_runs: int = 100,
+    ) -> None:
+        self._db = database
         self._max_events = max(10, max_events_per_run)
         self._max_runs = max(10, max_tracked_runs)
         self._lock = threading.Lock()
@@ -52,6 +81,8 @@ class ExecutionEventBus:
         self._run_order: deque[str] = deque()
         self._run_owners: dict[str, str] = {}
         self._subscribers: dict[str, list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[ExecutionEvent]]]] = defaultdict(list)
+        self._mem_seq: int = 0
+        self._dropped_events: int = 0
 
     def emit(
         self,
@@ -63,19 +94,54 @@ class ExecutionEventBus:
         status: str = "info",
         agent_id: str | None = None,
         payload: dict[str, Any] | None = None,
+        stream_type: str = "run",
     ) -> ExecutionEvent:
-        ev = ExecutionEvent(
-            event_id=f"ev_{uuid.uuid4().hex[:12]}",
-            run_id=run_id,
-            owner_id=owner_id,
-            stage=stage,
-            event_type=event_type,
-            status=status,
-            timestamp=round(time.time(), 3),
-            agent_id=agent_id,
-            payload=dict(payload or {}),
-        )
+        ts = round(time.time(), 3)
+        ev_id = f"ev_{uuid.uuid4().hex[:12]}"
+        clean_payload = dict(payload or {})
+        seq: int | None = None
+
+        if self._db is not None:
+            with self._db.write_transaction() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO execution_events (
+                        event_id, stream_id, stream_type, owner_id, stage,
+                        event_type, status, agent_id, payload_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ev_id,
+                        run_id,
+                        stream_type,
+                        owner_id,
+                        stage,
+                        event_type,
+                        status,
+                        agent_id,
+                        json.dumps(clean_payload, ensure_ascii=False, default=str),
+                        ts,
+                    ),
+                )
+                seq = int(cur.lastrowid) if cur.lastrowid is not None else None
+
         with self._lock:
+            if seq is None:
+                self._mem_seq += 1
+                seq = self._mem_seq
+            ev = ExecutionEvent(
+                event_id=ev_id,
+                run_id=run_id,
+                owner_id=owner_id,
+                stage=stage,
+                event_type=event_type,
+                status=status,
+                timestamp=ts,
+                agent_id=agent_id,
+                payload=clean_payload,
+                seq=seq,
+                stream_type=stream_type,
+            )
             if run_id not in self._history:
                 if len(self._run_order) >= self._max_runs:
                     evicted = self._run_order.popleft()
@@ -90,45 +156,139 @@ class ExecutionEventBus:
 
         for loop, q in subs:
             try:
-                loop.call_soon_threadsafe(q.put_nowait, ev)
+                loop.call_soon_threadsafe(self._enqueue_subscriber, q, ev)
             except Exception:
-                pass
+                with self._lock:
+                    self._dropped_events += 1
         return ev
 
-    def get_history(self, owner_id: str, run_id: str) -> list[dict[str, Any]]:
+    def _enqueue_subscriber(self, q: asyncio.Queue[ExecutionEvent], ev: ExecutionEvent) -> None:
+        try:
+            q.put_nowait(ev)
+        except asyncio.QueueFull:
+            with self._lock:
+                self._dropped_events += 1
+
+    def verify_access(self, owner_id: str, run_id: str) -> None:
+        """Authorize stream access using both in-memory registry and durable DB ownership (survives restarts)."""
         with self._lock:
             known_owner = self._run_owners.get(run_id)
-            if known_owner is not None and known_owner != owner_id:
+        if known_owner is not None:
+            if known_owner != owner_id:
                 raise PermissionError("Execution event stream belongs to a different principal.")
+            return
+        if self._db is not None:
+            db_owner = self._db.resolve_stream_owner(run_id)
+            if db_owner is not None:
+                with self._lock:
+                    self._run_owners[run_id] = db_owner
+                if db_owner != owner_id:
+                    raise PermissionError("Execution event stream belongs to a different principal.")
+
+    def get_history(
+        self,
+        owner_id: str,
+        run_id: str,
+        *,
+        last_event_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        self.verify_access(owner_id, run_id)
+        bounded_limit = max(1, min(limit, 500))
+
+        if self._db is not None:
+            after_seq = 0
+            clean_cursor = (last_event_id or "").strip()
+            with self._db.connection() as conn:
+                if clean_cursor:
+                    if clean_cursor.isdigit():
+                        after_seq = int(clean_cursor)
+                    else:
+                        row = conn.execute(
+                            "SELECT seq FROM execution_events WHERE stream_id = ? AND event_id = ? LIMIT 1",
+                            (run_id, clean_cursor),
+                        ).fetchone()
+                        if row is not None:
+                            after_seq = int(row["seq"])
+                rows = conn.execute(
+                    """
+                    SELECT seq, event_id, stream_id, stream_type, owner_id, stage,
+                           event_type, status, agent_id, payload_json, created_at
+                    FROM execution_events
+                    WHERE stream_id = ? AND seq > ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (run_id, after_seq, bounded_limit),
+                ).fetchall()
+            return [
+                ExecutionEvent(
+                    seq=int(r["seq"]),
+                    event_id=str(r["event_id"]),
+                    run_id=str(r["stream_id"]),
+                    stream_type=str(r["stream_type"]),
+                    owner_id=str(r["owner_id"]),
+                    stage=str(r["stage"]),
+                    event_type=str(r["event_type"]),
+                    status=str(r["status"]),
+                    agent_id=r["agent_id"],
+                    payload=json.loads(r["payload_json"] or "{}"),
+                    timestamp=float(r["created_at"]),
+                ).to_dict()
+                for r in rows
+            ]
+
+        with self._lock:
             events = list(self._history.get(run_id, []))
-        return [e.to_dict() for e in events]
+
+        clean_cursor = (last_event_id or "").strip()
+        if clean_cursor:
+            if clean_cursor.isdigit():
+                cutoff = int(clean_cursor)
+                events = [e for e in events if (e.seq or 0) > cutoff]
+            else:
+                for idx, e in enumerate(events):
+                    if e.event_id == clean_cursor:
+                        events = events[idx + 1 :]
+                        break
+        return [e.to_dict() for e in events[:bounded_limit]]
 
     async def stream_sse(
         self,
         owner_id: str,
         run_id: str,
         *,
+        last_event_id: str | None = None,
         heartbeat_seconds: float = 15.0,
     ) -> AsyncIterator[str]:
-        """Yield historical events followed by live SSE updates until terminal event or client disconnect."""
-        history = self.get_history(owner_id, run_id)
-        for item in history:
-            ev = ExecutionEvent(**item)
-            yield ev.to_sse()
-            if ev.event_type in {"run_completed", "run_failed", "run_cancelled"}:
-                return
+        """Yield durable historical events (respecting Last-Event-ID) then live updates without subscribe-gap drops."""
+        self.verify_access(owner_id, run_id)
 
+        # Subscribe BEFORE reading backlog so zero events emitted mid-read are ever dropped
         loop = asyncio.get_running_loop()
-        q: asyncio.Queue[ExecutionEvent] = asyncio.Queue(maxsize=128)
+        q: asyncio.Queue[ExecutionEvent] = asyncio.Queue(maxsize=256)
         sub_entry = (loop, q)
         with self._lock:
             self._subscribers[run_id].append(sub_entry)
+
+        seen_ids: set[str] = set()
         try:
+            history = self.get_history(owner_id, run_id, last_event_id=last_event_id)
+            for item in history:
+                ev = ExecutionEvent(**item)
+                seen_ids.add(ev.event_id)
+                yield ev.to_sse()
+                if ev.event_type in TERMINAL_EVENT_TYPES:
+                    return
+
             while True:
                 try:
                     ev = await asyncio.wait_for(q.get(), timeout=heartbeat_seconds)
+                    if ev.event_id in seen_ids:
+                        continue
+                    seen_ids.add(ev.event_id)
                     yield ev.to_sse()
-                    if ev.event_type in {"run_completed", "run_failed", "run_cancelled"}:
+                    if ev.event_type in TERMINAL_EVENT_TYPES:
                         break
                 except asyncio.TimeoutError:
                     yield ": heartbeat\n\n"
@@ -138,5 +298,13 @@ class ExecutionEventBus:
                 if sub_entry in subs:
                     subs.remove(sub_entry)
 
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "tracked_streams": len(self._history),
+                "active_subscribers": sum(len(v) for v in self._subscribers.values()),
+                "dropped_events": self._dropped_events,
+            }
 
-execution_event_bus = ExecutionEventBus()
+
+execution_event_bus = ExecutionEventBus(database=default_db)

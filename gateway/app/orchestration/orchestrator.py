@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import threading
 import time
@@ -13,8 +15,16 @@ from typing import Any, Awaitable, Callable
 
 from app.artifacts.manager import ArtifactManager, artifacts as default_artifacts
 from app.config import settings
+from app.intelligence.verifier import VerificationEngine
+from app.memory.semantic_memory import SemanticMemoryStore, semantic_memory as default_scoped_memory
 from app.memory.session import MemoryManager, OwnershipError, memory_manager as default_memory
-from app.orchestration.task_planner import ExecutionPlan, PlanStep, TaskPlanner, task_planner
+from app.orchestration.task_planner import (
+    ExecutionPlan,
+    PlanStep,
+    PlanValidationError,
+    TaskPlanner,
+    task_planner,
+)
 from app.orchestration.tool_registry import ToolRegistry, tool_registry
 from app.routing.intent_engine import (
     IntentCategory,
@@ -29,6 +39,7 @@ from app.services.client import client as default_http_client
 from app.services.dispatcher import Dispatcher, dispatcher as default_dispatcher
 from app.storage.database import Database, db as default_db
 from app.supervisor.context import RequestContext
+from app.workspace import WORKSPACE
 
 
 class TaskState(str, Enum):
@@ -68,21 +79,30 @@ class Orchestrator:
         *,
         database: Database | None = None,
         memory: MemoryManager | None = None,
+        scoped_memory: SemanticMemoryStore | None = None,
         artifact_mgr: ArtifactManager | None = None,
         engine: IntentEngine | None = None,
         planner: TaskPlanner | None = None,
         registry: ToolRegistry | None = None,
         policy: PolicyEngine | None = None,
         disp: Dispatcher | None = None,
+        approval_ttl_seconds: float = 900.0,
     ) -> None:
         self._db = database or default_db
         self._memory = memory or default_memory
+        if scoped_memory is not None:
+            self._scoped_memory = scoped_memory
+        elif database is None or database is default_db:
+            self._scoped_memory = default_scoped_memory
+        else:
+            self._scoped_memory = SemanticMemoryStore(database=self._db)
         self._artifacts = artifact_mgr or default_artifacts
         self._intent_engine = engine or intent_engine
         self._planner = planner or task_planner
         self._tool_registry = registry or tool_registry
         self._policy = policy or policy_engine
         self._dispatcher = disp or default_dispatcher
+        self.approval_ttl_seconds = max(1.0, float(approval_ttl_seconds))
         self._cancel_flags: dict[str, threading.Event] = {}
         self._cancel_lock = threading.Lock()
 
@@ -105,7 +125,7 @@ class Orchestrator:
         error: str | None = None,
     ) -> None:
         now = time.time()
-        with self._db.connection() as conn:
+        with self._db.write_transaction() as conn:
             existing = conn.execute("SELECT state, created_at FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
             if existing is None:
                 conn.execute(
@@ -229,46 +249,327 @@ class Orchestrator:
         self._db.record_audit("task_cancel", "cancelled", owner_id=owner_id, resource=task_id)
         return self.get_task(owner_id, task_id) or task
 
-    # --- Synchronous Orchestration (Deterministic for Tests & Sync Workers) ---
+    # --- Action-Bound, Expiring, Atomic-CAS Approval Helpers (AUD-002) ---
 
-    def execute_sync(
+    @staticmethod
+    def _compute_action_hash(
+        *,
+        owner_id: str,
+        session_id: str,
+        prompt: str,
+        plan: ExecutionPlan,
+    ) -> str:
+        """Compute deterministic SHA-256 integrity hash binding an approval to exact proposed actions."""
+        canonical = {
+            "owner_id": owner_id,
+            "session_id": session_id,
+            "prompt": prompt,
+            "intent": plan.intent.value,
+            "risk_level": plan.risk_level.value,
+            "steps": [
+                {
+                    "step_id": s.step_id,
+                    "assigned_agent_or_tool": s.assigned_agent_or_tool,
+                    "required_capabilities": list(s.required_capabilities),
+                    "dependencies": list(s.dependencies),
+                    "risk_level": s.risk_level.value,
+                    "objective": s.objective,
+                }
+                for s in plan.steps
+            ],
+        }
+        raw = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _create_approval_record(
+        self,
+        *,
+        task_id: str,
+        owner_id: str,
+        session_id: str,
+        prompt: str,
+        plan: ExecutionPlan,
+        action_name: str,
+        capability: str,
+        reason: str,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = now if now is not None else time.time()
+        approval_id = f"apr_{uuid.uuid4().hex[:14]}"
+        params_hash = self._compute_action_hash(
+            owner_id=owner_id,
+            session_id=session_id,
+            prompt=prompt,
+            plan=plan,
+        )
+        expires_at = ts + self.approval_ttl_seconds
+        plan_json = json.dumps(plan.model_dump(mode="json"), ensure_ascii=False, default=str)
+        with self._db.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO approvals (
+                    approval_id, task_id, owner_id, session_id, action_name, capability,
+                    params_hash, plan_json, risk_level, status, reason, expires_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+                """,
+                (
+                    approval_id,
+                    task_id,
+                    owner_id,
+                    session_id,
+                    action_name,
+                    capability,
+                    params_hash,
+                    plan_json,
+                    plan.risk_level.value,
+                    reason[:500],
+                    expires_at,
+                    ts,
+                    ts,
+                ),
+            )
+        return {
+            "approval_id": approval_id,
+            "task_id": task_id,
+            "params_hash": params_hash,
+            "expires_at": expires_at,
+        }
+
+    def get_approval(self, owner_id: str, task_id: str) -> dict[str, Any] | None:
+        with self._db.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM approvals WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["owner_id"] != owner_id:
+            raise OwnershipError("Approval belongs to a different principal.")
+        return dict(row)
+
+    def _consume_or_reject_approval(
+        self,
+        *,
+        principal: Principal,
+        task_id: str,
+        decision: str,
+        request_id: str | None = None,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any], ExecutionPlan | None]:
+        """Atomically verify ownership, expiration, parameter hash, and transition WAITING_FOR_APPROVAL."""
+        ts = now if now is not None else time.time()
+        expired_error: str | None = None
+        tampered_error: str | None = None
+        audit_entry: tuple[str, str, dict[str, Any]] | None = None
+        frozen_plan: ExecutionPlan | None = None
+
+        with self._db.write_transaction() as conn:
+            task_row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if task_row is None:
+                raise KeyError(f"Task '{task_id}' not found.")
+            if task_row["owner_id"] != principal.owner_id:
+                raise OwnershipError("Task belongs to a different principal.")
+            if task_row["state"] != TaskState.WAITING_FOR_APPROVAL.value:
+                raise ValueError(
+                    f"Task '{task_id}' is not waiting for approval (state={task_row['state']})."
+                )
+
+            apr_row = conn.execute(
+                "SELECT * FROM approvals WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+
+            if apr_row is not None:
+                if apr_row["status"] != "pending":
+                    raise ValueError(
+                        f"Approval '{apr_row['approval_id']}' is no longer pending (status={apr_row['status']})."
+                    )
+                if float(apr_row["expires_at"]) <= ts:
+                    conn.execute(
+                        "UPDATE approvals SET status = 'expired', updated_at = ? WHERE approval_id = ? AND status = 'pending'",
+                        (ts, apr_row["approval_id"]),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE tasks SET state = ?, approval_status = 'expired', error = ?, updated_at = ?
+                        WHERE task_id = ? AND state = ?
+                        """,
+                        (TaskState.CANCELLED.value, "Approval expired before decision.", ts, task_id, TaskState.WAITING_FOR_APPROVAL.value),
+                    )
+                    expired_error = f"Approval '{apr_row['approval_id']}' has expired."
+                    audit_entry = ("task_approval_expired", "expired", {"approval_id": apr_row["approval_id"]})
+                else:
+                    frozen_plan = ExecutionPlan.model_validate_json(apr_row["plan_json"])
+                    recomputed_hash = self._compute_action_hash(
+                        owner_id=task_row["owner_id"],
+                        session_id=task_row["session_id"],
+                        prompt=task_row["prompt"],
+                        plan=frozen_plan,
+                    )
+                    if not hmac.compare_digest(recomputed_hash, str(apr_row["params_hash"])):
+                        conn.execute(
+                            "UPDATE approvals SET status = 'invalidated', updated_at = ? WHERE approval_id = ? AND status = 'pending'",
+                            (ts, apr_row["approval_id"]),
+                        )
+                        conn.execute(
+                            """
+                            UPDATE tasks SET state = ?, approval_status = 'invalidated', error = ?, updated_at = ?
+                            WHERE task_id = ? AND state = ?
+                            """,
+                            (
+                                TaskState.CANCELLED.value,
+                                "Approval invalidated due to action/parameter tampering.",
+                                ts,
+                                task_id,
+                                TaskState.WAITING_FOR_APPROVAL.value,
+                            ),
+                        )
+                        tampered_error = (
+                            f"Approval '{apr_row['approval_id']}' invalidated: action parameters changed since request."
+                        )
+                        audit_entry = ("task_approval_invalidated", "invalidated", {"approval_id": apr_row["approval_id"]})
+
+            if expired_error is None and tampered_error is None:
+                if decision == "reject":
+                    if apr_row is not None:
+                        cur_a = conn.execute(
+                            """
+                            UPDATE approvals SET status = 'rejected', decided_at = ?, decided_by = ?, updated_at = ?
+                            WHERE approval_id = ? AND status = 'pending'
+                            """,
+                            (ts, principal.owner_id, ts, apr_row["approval_id"]),
+                        )
+                        if cur_a.rowcount != 1:
+                            raise ValueError("Approval was already decided concurrently.")
+                    cur_t = conn.execute(
+                        """
+                        UPDATE tasks SET state = ?, approval_status = 'rejected', error = ?, updated_at = ?
+                        WHERE task_id = ? AND state = ?
+                        """,
+                        (TaskState.CANCELLED.value, "Rejected by user.", ts, task_id, TaskState.WAITING_FOR_APPROVAL.value),
+                    )
+                    if cur_t.rowcount != 1:
+                        raise ValueError(f"Task '{task_id}' was already decided concurrently.")
+                    audit_entry = (
+                        "task_approval",
+                        "rejected",
+                        {"approval_id": apr_row["approval_id"] if apr_row is not None else None},
+                    )
+                else:
+                    if apr_row is not None:
+                        cur_a = conn.execute(
+                            """
+                            UPDATE approvals SET status = 'consumed', decided_at = ?, decided_by = ?, updated_at = ?
+                            WHERE approval_id = ? AND status = 'pending'
+                            """,
+                            (ts, principal.owner_id, ts, apr_row["approval_id"]),
+                        )
+                        if cur_a.rowcount != 1:
+                            raise ValueError("Approval was already consumed concurrently.")
+                    cur_t = conn.execute(
+                        """
+                        UPDATE tasks SET state = ?, approval_status = 'approved', updated_at = ?
+                        WHERE task_id = ? AND state = ?
+                        """,
+                        (TaskState.READY.value, ts, task_id, TaskState.WAITING_FOR_APPROVAL.value),
+                    )
+                    if cur_t.rowcount != 1:
+                        raise ValueError(f"Task '{task_id}' was already approved or modified concurrently.")
+                    audit_entry = (
+                        "task_approval",
+                        "approved",
+                        {"approval_id": apr_row["approval_id"] if apr_row is not None else None},
+                    )
+
+            updated_row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            updated_task = self._row_to_task_dict(updated_row)
+
+        if audit_entry is not None:
+            self._db.record_audit(
+                audit_entry[0],
+                audit_entry[1],
+                owner_id=principal.owner_id,
+                request_id=request_id,
+                resource=task_id,
+                details=audit_entry[2],
+            )
+        if expired_error:
+            raise ValueError(expired_error)
+        if tampered_error:
+            raise ValueError(tampered_error)
+        return updated_task, frozen_plan
+
+    # --- Shared Deduplicated Planning, Policy, Payload & Verification Helpers (AUD-007, AUD-015) ---
+
+    @staticmethod
+    def _infer_step_action(step: PlanStep) -> str:
+        svc = step.assigned_agent_or_tool
+        if svc == "browser_use":
+            return "browse"
+        if svc == "open_interpreter":
+            return "execute" if step.risk_level in {RiskLevel.HIGH, RiskLevel.CRITICAL} else "analyze"
+        if svc == "openhands":
+            return "write"
+        if svc in {"autogpt", "crewai"}:
+            return "plan"
+        return "dispatch"
+
+    def _scope_denied_response(self, principal: Principal, req_id: str, session_id: str | None) -> dict[str, Any]:
+        self._db.record_audit(
+            "orchestrator_scope_denied",
+            "forbidden_scope",
+            owner_id=principal.owner_id,
+            request_id=req_id,
+            resource="chat",
+            details={"scopes": sorted(principal.scopes)},
+        )
+        return {
+            "request_id": req_id,
+            "task_id": None,
+            "session_id": session_id,
+            "state": TaskState.FAILED.value,
+            "success": False,
+            "retryable": False,
+            "error": "forbidden_scope: Principal lacks required 'chat' scope.",
+            "response": "Access denied: missing required 'chat' scope.",
+            "results": {},
+        }
+
+    def _initialize_request_context(
         self,
         *,
         principal: Principal,
         prompt: str,
-        session_id: str | None = None,
-        request_context: dict[str, Any] | None = None,
-        request_id: str | None = None,
-        use_persistent_memory: bool = False,
-        step_runner: SyncStepRunner | None = None,
-        direct_responder: SyncDirectResponder | None = None,
-        approved_task_id: str | None = None,
-    ) -> dict[str, Any]:
-        req_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
-        if not principal.has_scope("chat"):
-            self._db.record_audit(
-                "orchestrator_scope_denied",
-                "forbidden_scope",
-                owner_id=principal.owner_id,
-                request_id=req_id,
-                resource="chat",
-                details={"scopes": sorted(principal.scopes)},
-            )
-            return {
-                "request_id": req_id,
-                "task_id": None,
-                "session_id": session_id,
-                "state": TaskState.FAILED.value,
-                "success": False,
-                "retryable": False,
-                "error": "forbidden_scope: Principal lacks required 'chat' scope.",
-                "response": "Access denied: missing required 'chat' scope.",
-                "results": {},
-            }
+        session_id: str | None,
+        request_context: dict[str, Any] | None,
+        req_id: str,
+        use_persistent_memory: bool,
+        task_id: str,
+        approval_granted: bool,
+    ) -> tuple[str, list[dict[str, Any]], RequestContext]:
         sid = self._memory.ensure_session(principal.owner_id, session_id, title=prompt[:60])
         history = self._memory.get_history(principal.owner_id, sid)
-        user_mem = self._memory.get_user_memory(principal.owner_id) if use_persistent_memory else []
-
+        user_mem: list[dict[str, Any]] = []
+        if use_persistent_memory:
+            user_mem.extend(self._memory.get_user_memory(principal.owner_id))
+            scoped_hits = self._scoped_memory.search(
+                owner_id=principal.owner_id,
+                query=prompt,
+                top_k=5,
+            )
+            for hit in scoped_hits:
+                user_mem.append(
+                    {
+                        "key": f"{hit['namespace']}:{hit['key']}",
+                        "value": hit["content"],
+                        "source": "scoped_memory",
+                        "memory_id": hit["memory_id"],
+                        "namespace": hit["namespace"],
+                        "score": hit.get("score"),
+                        "trusted": False,  # Strictly untrusted informational data
+                    }
+                )
         ctx = RequestContext(
             request_id=req_id,
             owner_id=principal.owner_id,
@@ -278,79 +579,128 @@ class Orchestrator:
             session_history=history,
             user_memory=user_mem,
         )
-
-        task_id = approved_task_id or f"task_{uuid.uuid4().hex[:12]}"
-        approval_granted = approved_task_id is not None
-
         if not approval_granted:
             self._memory.add_message(principal.owner_id, sid, "user", {"prompt": prompt, "request_id": req_id})
             self._save_task(
-                task_id=task_id,
-                owner_id=principal.owner_id,
-                session_id=sid,
-                prompt=prompt,
-                intent="pending",
-                state=TaskState.PENDING,
-                risk_level="low",
-                requires_approval=False,
-                approval_status=None,
-                plan={},
-                results={},
+                task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
+                intent="pending", state=TaskState.PENDING, risk_level="low",
+                requires_approval=False, approval_status=None, plan={}, results={},
             )
             self._save_task(
+                task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
+                intent="planning", state=TaskState.PLANNING, risk_level="low",
+                requires_approval=False, approval_status=None, plan={}, results={},
+            )
+        return sid, history, ctx
+
+    def _finalize_bypass_response(
+        self,
+        *,
+        principal: Principal,
+        req_id: str,
+        task_id: str,
+        sid: str,
+        prompt: str,
+        plan: ExecutionPlan,
+        reply_text: str,
+        approval_granted: bool,
+        ctx: RequestContext,
+    ) -> dict[str, Any]:
+        final_state = TaskState.WAITING_FOR_APPROVAL if plan.requires_approval and not approval_granted else TaskState.COMPLETED
+        self._save_task(
+            task_id=task_id,
+            owner_id=principal.owner_id,
+            session_id=sid,
+            prompt=prompt,
+            intent=plan.intent.value,
+            state=final_state,
+            risk_level=plan.risk_level.value,
+            requires_approval=plan.requires_approval,
+            approval_status="pending" if final_state == TaskState.WAITING_FOR_APPROVAL else ("approved" if approval_granted else None),
+            plan=plan.model_dump(mode="json"),
+            results={},
+        )
+        apr_rec = (
+            self._create_approval_record(
                 task_id=task_id,
                 owner_id=principal.owner_id,
                 session_id=sid,
                 prompt=prompt,
-                intent="planning",
-                state=TaskState.PLANNING,
-                risk_level="low",
-                requires_approval=False,
-                approval_status=None,
-                plan={},
-                results={},
+                plan=plan,
+                action_name=plan.intent.value,
+                capability="direct_review",
+                reason=plan.reason or "Explicit approval required.",
             )
+            if final_state == TaskState.WAITING_FOR_APPROVAL
+            else None
+        )
+        self._memory.add_message(
+            principal.owner_id,
+            sid,
+            "assistant",
+            {"task_id": task_id, "response": reply_text, "intent": plan.intent.value},
+        )
+        return self._build_response(
+            req_id,
+            task_id,
+            sid,
+            final_state,
+            prompt,
+            plan,
+            [],
+            {},
+            reply_text,
+            ctx,
+            approval_id=apr_rec["approval_id"] if apr_rec else None,
+            approval_expires_at=apr_rec["expires_at"] if apr_rec else None,
+        )
 
-        decision = self._intent_engine.classify(prompt)
-        plan = self._planner.build_plan(prompt, decision)
-        ctx.intent = plan.intent.value
-
-        # Fast-path 1: Direct conversation / clarification / safe fallback (NO tools/agents!)
-        if plan.bypass_planning:
-            if plan.action == RoutingAction.DIRECT_REPLY:
-                reply_text = (
-                    direct_responder(prompt, history)
-                    if direct_responder
-                    else self._offline_direct_reply(prompt, decision.language)
-                )
-            else:
-                reply_text = plan.clarification_question or "Please clarify your request; no tools were executed."
-
-            final_state = TaskState.WAITING_FOR_APPROVAL if plan.requires_approval else TaskState.COMPLETED
+    def _validate_plan_and_policies(
+        self,
+        *,
+        principal: Principal,
+        req_id: str,
+        task_id: str,
+        sid: str,
+        prompt: str,
+        plan: ExecutionPlan,
+        approval_granted: bool,
+        ctx: RequestContext,
+    ) -> dict[str, Any] | None:
+        """Validate DAG invariants/budgets and contextual ALLOW/ASK/DENY policy on every planned step."""
+        try:
+            self._planner.validate_plan(plan.steps, principal=principal)
+        except PlanValidationError as exc:
+            reason = str(exc)
             self._save_task(
                 task_id=task_id,
                 owner_id=principal.owner_id,
                 session_id=sid,
                 prompt=prompt,
                 intent=plan.intent.value,
-                state=final_state,
+                state=TaskState.FAILED,
                 risk_level=plan.risk_level.value,
-                requires_approval=plan.requires_approval,
-                approval_status="pending" if plan.requires_approval else None,
+                requires_approval=False,
+                approval_status="plan_invalid",
                 plan=plan.model_dump(mode="json"),
                 results={},
+                error=reason,
             )
-            response_obj = self._build_response(
-                req_id, task_id, sid, final_state, prompt, plan, [], {}, reply_text, ctx
+            return self._build_response(
+                req_id, task_id, sid, TaskState.FAILED, prompt, plan,
+                [self._step_summary(s, TaskState.FAILED.value, error=reason) for s in plan.steps],
+                {}, f"Execution plan rejected: {reason}", ctx,
             )
-            self._memory.add_message(principal.owner_id, sid, "assistant", {"task_id": task_id, "response": reply_text, "intent": plan.intent.value})
-            return response_obj
 
-        # Layer: Independent Policy Validation on every planned step BEFORE execution
         for step in plan.steps:
             svc_cfg = self._dispatcher.get_service(step.assigned_agent_or_tool)
             args = {"prompt": prompt, "workspace": svc_cfg["workspace"] if svc_cfg else None}
             self._tool_registry.validate_arguments(step.assigned_agent_or_tool, args)
+            primary_cap = (
+                step.required_capabilities[0]
+                if step.required_capabilities
+                else step.assigned_agent_or_tool
+            )
             pol = self._policy.evaluate_tool_call(
                 principal=principal,
                 tool_name=step.assigned_agent_or_tool,
@@ -359,6 +709,11 @@ class Orchestrator:
                 arguments=args,
                 approval_granted=approval_granted,
                 request_id=req_id,
+                session_id=sid,
+                service=step.assigned_agent_or_tool,
+                capability=primary_cap,
+                resource=args.get("workspace"),
+                action=self._infer_step_action(step),
             )
             if not pol.allowed:
                 if pol.requires_approval:
@@ -375,13 +730,24 @@ class Orchestrator:
                         plan=plan.model_dump(mode="json"),
                         results={},
                     )
+                    apr_rec = self._create_approval_record(
+                        task_id=task_id,
+                        owner_id=principal.owner_id,
+                        session_id=sid,
+                        prompt=prompt,
+                        plan=plan,
+                        action_name=step.assigned_agent_or_tool,
+                        capability=",".join(step.required_capabilities),
+                        reason=pol.reason,
+                    )
                     msg = f"Approval required before executing '{step.assigned_agent_or_tool}': {pol.reason}"
                     return self._build_response(
                         req_id, task_id, sid, TaskState.WAITING_FOR_APPROVAL, prompt, plan,
                         [self._step_summary(s, TaskState.WAITING_FOR_APPROVAL.value) for s in plan.steps],
                         {}, msg, ctx,
+                        approval_id=apr_rec["approval_id"],
+                        approval_expires_at=apr_rec["expires_at"],
                     )
-                # Hard policy denial (SSRF, workspace escape, sandbox required, forbidden scope)
                 self._save_task(
                     task_id=task_id,
                     owner_id=principal.owner_id,
@@ -404,31 +770,196 @@ class Orchestrator:
 
         # Transition READY -> RUNNING
         self._save_task(
-            task_id=task_id,
-            owner_id=principal.owner_id,
-            session_id=sid,
-            prompt=prompt,
-            intent=plan.intent.value,
-            state=TaskState.READY,
-            risk_level=plan.risk_level.value,
-            requires_approval=plan.requires_approval,
-            approval_status="approved" if approval_granted else None,
-            plan=plan.model_dump(mode="json"),
-            results={},
+            task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
+            intent=plan.intent.value, state=TaskState.READY, risk_level=plan.risk_level.value,
+            requires_approval=plan.requires_approval, approval_status="approved" if approval_granted else None,
+            plan=plan.model_dump(mode="json"), results={},
         )
         self._save_task(
-            task_id=task_id,
-            owner_id=principal.owner_id,
-            session_id=sid,
-            prompt=prompt,
-            intent=plan.intent.value,
-            state=TaskState.RUNNING,
-            risk_level=plan.risk_level.value,
-            requires_approval=plan.requires_approval,
-            approval_status="approved" if approval_granted else None,
-            plan=plan.model_dump(mode="json"),
-            results={},
+            task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
+            intent=plan.intent.value, state=TaskState.RUNNING, risk_level=plan.risk_level.value,
+            requires_approval=plan.requires_approval, approval_status="approved" if approval_granted else None,
+            plan=plan.model_dump(mode="json"), results={},
         )
+        return None
+
+    def _build_step_payload(
+        self,
+        *,
+        task_id: str,
+        step: PlanStep,
+        prompt: str,
+        sid: str,
+        ctx: RequestContext,
+        results_by_service: dict[str, dict[str, Any]],
+        approval_granted: bool,
+    ) -> dict[str, Any]:
+        svc_cfg = self._dispatcher.get_service(step.assigned_agent_or_tool)
+        return {
+            "task_id": f"{task_id}:{step.step_id}",
+            "prompt": prompt,
+            "session_id": sid,
+            "context": ctx.to_agent_payload_context(),
+            "artifacts": ctx.artifacts,
+            "workspace": svc_cfg["workspace"] if svc_cfg else None,
+            "previous_results": {k: results_by_service[k] for k in results_by_service},
+            "approved": approval_granted,
+        }
+
+    def _verify_and_finalize(
+        self,
+        *,
+        principal: Principal,
+        req_id: str,
+        task_id: str,
+        sid: str,
+        prompt: str,
+        plan: ExecutionPlan,
+        approval_granted: bool,
+        cancelled_any: bool,
+        timed_out_any: bool,
+        failed_any: bool,
+        step_summaries: dict[str, dict[str, Any]],
+        results_by_service: dict[str, dict[str, Any]],
+        ctx: RequestContext,
+    ) -> dict[str, Any]:
+        if cancelled_any:
+            final_state = TaskState.CANCELLED
+            final_text = "Task was cancelled."
+        elif timed_out_any:
+            final_state = TaskState.FAILED
+            final_text = f"Task exceeded overall execution timeout budget ({plan.budget_timeout_seconds}s)."
+        elif failed_any:
+            final_state = TaskState.FAILED
+            final_text = self._synthesize_failure_text(results_by_service)
+        else:
+            self._save_task(
+                task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
+                intent=plan.intent.value, state=TaskState.VERIFYING, risk_level=plan.risk_level.value,
+                requires_approval=plan.requires_approval, approval_status="approved" if approval_granted else None,
+                plan=plan.model_dump(mode="json"), results=results_by_service,
+            )
+            defects: list[str] = []
+            for s in plan.steps:
+                report = VerificationEngine.verify_step_outcome(
+                    step_id=s.step_id,
+                    service_name=s.assigned_agent_or_tool,
+                    result=results_by_service.get(s.assigned_agent_or_tool),
+                    workspace_root=WORKSPACE,
+                )
+                if not report.independently_verified:
+                    defects.extend(report.defects)
+                    if s.step_id in step_summaries:
+                        step_summaries[s.step_id]["verified"] = False
+                        step_summaries[s.step_id]["error"] = "; ".join(report.defects)
+            if not defects:
+                final_state = TaskState.COMPLETED
+                final_text = self._synthesize_success_text(plan, results_by_service)
+            else:
+                final_state = TaskState.FAILED
+                final_text = "Result verification failed: " + "; ".join(defects)
+
+        self._save_task(
+            task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
+            intent=plan.intent.value, state=final_state, risk_level=plan.risk_level.value,
+            requires_approval=plan.requires_approval, approval_status="approved" if approval_granted else None,
+            plan=plan.model_dump(mode="json"), results=results_by_service,
+            error=None if final_state == TaskState.COMPLETED else final_text,
+        )
+        unrun_state = TaskState.CANCELLED.value if (cancelled_any or timed_out_any) else TaskState.PENDING.value
+        ordered_summaries = [
+            step_summaries.get(s.step_id, self._step_summary(s, unrun_state))
+            for s in plan.steps
+        ]
+        self._memory.add_message(
+            principal.owner_id,
+            sid,
+            "assistant",
+            {"task_id": task_id, "state": final_state.value, "response": final_text, "intent": plan.intent.value},
+        )
+        return self._build_response(
+            req_id, task_id, sid, final_state, prompt, plan, ordered_summaries, results_by_service, final_text, ctx
+        )
+
+    # --- Synchronous Orchestration (Deterministic for Tests & Sync Workers) ---
+
+    def execute_sync(
+        self,
+        *,
+        principal: Principal,
+        prompt: str,
+        session_id: str | None = None,
+        request_context: dict[str, Any] | None = None,
+        request_id: str | None = None,
+        use_persistent_memory: bool = False,
+        step_runner: SyncStepRunner | None = None,
+        direct_responder: SyncDirectResponder | None = None,
+        approved_task_id: str | None = None,
+        approved_plan: ExecutionPlan | None = None,
+        task_timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        req_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
+        if not principal.has_scope("chat"):
+            return self._scope_denied_response(principal, req_id, session_id)
+
+        task_id = approved_task_id or f"task_{uuid.uuid4().hex[:12]}"
+        approval_granted = approved_task_id is not None
+        sid, history, ctx = self._initialize_request_context(
+            principal=principal,
+            prompt=prompt,
+            session_id=session_id,
+            request_context=request_context,
+            req_id=req_id,
+            use_persistent_memory=use_persistent_memory,
+            task_id=task_id,
+            approval_granted=approval_granted,
+        )
+
+        if approved_plan is not None:
+            plan = approved_plan
+            decision_lang = "en"
+        else:
+            decision = self._intent_engine.classify(prompt, session_history=history)
+            plan = self._planner.build_plan(prompt, decision, principal=principal)
+            decision_lang = decision.language
+        if task_timeout_seconds is not None:
+            plan = plan.model_copy(update={"budget_timeout_seconds": max(0.05, float(task_timeout_seconds))})
+        ctx.intent = plan.intent.value
+
+        # Fast-path: Direct conversation / clarification / safe fallback (NO tools/agents!)
+        if plan.bypass_planning:
+            if plan.action == RoutingAction.DIRECT_REPLY:
+                reply_text = (
+                    direct_responder(prompt, history)
+                    if direct_responder
+                    else self._offline_direct_reply(prompt, decision_lang)
+                )
+            else:
+                reply_text = plan.clarification_question or "Please clarify your request; no tools were executed."
+            return self._finalize_bypass_response(
+                principal=principal,
+                req_id=req_id,
+                task_id=task_id,
+                sid=sid,
+                prompt=prompt,
+                plan=plan,
+                reply_text=reply_text,
+                approval_granted=approval_granted,
+                ctx=ctx,
+            )
+
+        early = self._validate_plan_and_policies(
+            principal=principal,
+            req_id=req_id,
+            task_id=task_id,
+            sid=sid,
+            prompt=prompt,
+            plan=plan,
+            approval_granted=approval_granted,
+            ctx=ctx,
+        )
+        if early is not None:
+            return early
 
         cancel_evt = threading.Event()
         with self._cancel_lock:
@@ -439,12 +970,20 @@ class Orchestrator:
         completed_ids: set[str] = set()
         failed_any = False
         cancelled_any = False
+        timed_out_any = False
+        budget_s = min(plan.budget_timeout_seconds, settings.max_task_timeout_seconds)
+        deadline = time.monotonic() + budget_s
+        max_workers = max(1, settings.max_concurrent_steps)
 
         try:
             remaining = list(plan.steps)
             while remaining:
                 if cancel_evt.is_set():
                     cancelled_any = True
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out_any = True
+                    cancel_evt.set()
                     break
 
                 ready_batch = [s for s in remaining if all(dep in completed_ids for dep in s.dependencies)]
@@ -454,22 +993,23 @@ class Orchestrator:
 
                 def _run_one(step: PlanStep) -> tuple[PlanStep, dict[str, Any], float]:
                     t0 = time.monotonic()
-                    svc_cfg = self._dispatcher.get_service(step.assigned_agent_or_tool)
-                    payload = {
-                        "task_id": f"{task_id}:{step.step_id}",
-                        "prompt": prompt,
-                        "session_id": sid,
-                        "context": ctx.to_agent_payload_context(),
-                        "artifacts": ctx.artifacts,
-                        "workspace": svc_cfg["workspace"] if svc_cfg else None,
-                        "previous_results": {k: results_by_service[k] for k in results_by_service},
-                        "approved": approval_granted,
-                    }
+                    payload = self._build_step_payload(
+                        task_id=task_id,
+                        step=step,
+                        prompt=prompt,
+                        sid=sid,
+                        ctx=ctx,
+                        results_by_service=results_by_service,
+                        approval_granted=approval_granted,
+                    )
                     attempts = 1 + (step.max_retries if step.idempotent else 0)
                     last_res: dict[str, Any] = {"success": False, "error": "no_runner", "message": "No step runner configured."}
                     for _attempt in range(attempts):
                         if cancel_evt.is_set():
                             last_res = {"success": False, "status_code": 499, "error": "cancelled", "message": "Cancelled"}
+                            break
+                        if time.monotonic() >= deadline:
+                            last_res = {"success": False, "status_code": 504, "error": "task_timeout", "message": "Task timeout budget exceeded."}
                             break
                         if step_runner is not None:
                             last_res = step_runner(step, payload)
@@ -477,15 +1017,17 @@ class Orchestrator:
                             break
                     return step, last_res, round((time.monotonic() - t0) * 1000.0, 2)
 
-                if len(ready_batch) > 1:
-                    with ThreadPoolExecutor(max_workers=min(len(ready_batch), 4)) as pool:
+                if len(ready_batch) > 1 and max_workers > 1:
+                    with ThreadPoolExecutor(max_workers=min(len(ready_batch), max_workers)) as pool:
                         batch_out = list(pool.map(_run_one, ready_batch))
                 else:
-                    batch_out = [_run_one(ready_batch[0])]
+                    batch_out = [_run_one(s) for s in ready_batch]
 
                 for step, res, dur_ms in batch_out:
                     results_by_service[step.assigned_agent_or_tool] = res
                     ctx.set_step_result(step.step_id, res)
+                    if res.get("error") == "task_timeout":
+                        timed_out_any = True
                     if res.get("success"):
                         completed_ids.add(step.step_id)
                         step_summaries[step.step_id] = self._step_summary(
@@ -498,73 +1040,29 @@ class Orchestrator:
                         )
 
                 remaining = [s for s in remaining if s.step_id not in {b[0].step_id for b in batch_out}]
-                if failed_any:
+                if failed_any or timed_out_any:
                     break
 
-            # VERIFYING stage
-            if cancelled_any:
-                final_state = TaskState.CANCELLED
-                final_text = "Task was cancelled."
-            elif failed_any:
-                final_state = TaskState.FAILED
-                final_text = self._synthesize_failure_text(results_by_service)
-            else:
-                self._save_task(
-                    task_id=task_id,
-                    owner_id=principal.owner_id,
-                    session_id=sid,
-                    prompt=prompt,
-                    intent=plan.intent.value,
-                    state=TaskState.VERIFYING,
-                    risk_level=plan.risk_level.value,
-                    requires_approval=plan.requires_approval,
-                    approval_status="approved" if approval_granted else None,
-                    plan=plan.model_dump(mode="json"),
-                    results=results_by_service,
-                )
-                all_verified = all(
-                    self._verify_step_result(results_by_service.get(s.assigned_agent_or_tool, {}))
-                    for s in plan.steps
-                )
-                if all_verified:
-                    final_state = TaskState.COMPLETED
-                    final_text = self._synthesize_success_text(plan, results_by_service)
-                else:
-                    final_state = TaskState.FAILED
-                    final_text = "Result verification failed: downstream agent produced empty or invalid output."
-
-            self._save_task(
+            return self._verify_and_finalize(
+                principal=principal,
+                req_id=req_id,
                 task_id=task_id,
-                owner_id=principal.owner_id,
-                session_id=sid,
+                sid=sid,
                 prompt=prompt,
-                intent=plan.intent.value,
-                state=final_state,
-                risk_level=plan.risk_level.value,
-                requires_approval=plan.requires_approval,
-                approval_status="approved" if approval_granted else None,
-                plan=plan.model_dump(mode="json"),
-                results=results_by_service,
-                error=None if final_state == TaskState.COMPLETED else final_text,
-            )
-            ordered_summaries = [
-                step_summaries.get(s.step_id, self._step_summary(s, TaskState.CANCELLED.value if cancelled_any else TaskState.PENDING.value))
-                for s in plan.steps
-            ]
-            self._memory.add_message(
-                principal.owner_id,
-                sid,
-                "assistant",
-                {"task_id": task_id, "state": final_state.value, "response": final_text, "intent": plan.intent.value},
-            )
-            return self._build_response(
-                req_id, task_id, sid, final_state, prompt, plan, ordered_summaries, results_by_service, final_text, ctx
+                plan=plan,
+                approval_granted=approval_granted,
+                cancelled_any=cancelled_any,
+                timed_out_any=timed_out_any,
+                failed_any=failed_any,
+                step_summaries=step_summaries,
+                results_by_service=results_by_service,
+                ctx=ctx,
             )
         finally:
             with self._cancel_lock:
                 self._cancel_flags.pop(task_id, None)
 
-    # --- Async Orchestration (Used by FastAPI Gateway endpoints) ---
+    # --- Async Orchestration (Used by FastAPI Gateway endpoints; blocking I/O offloaded via asyncio.to_thread) ---
 
     async def execute_async(
         self,
@@ -576,60 +1074,37 @@ class Orchestrator:
         request_id: str | None = None,
         use_persistent_memory: bool = False,
         approved_task_id: str | None = None,
+        approved_plan: ExecutionPlan | None = None,
+        job_id: str | None = None,
+        task_timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         req_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
         if not principal.has_scope("chat"):
-            self._db.record_audit(
-                "orchestrator_scope_denied",
-                "forbidden_scope",
-                owner_id=principal.owner_id,
-                request_id=req_id,
-                resource="chat",
-                details={"scopes": sorted(principal.scopes)},
-            )
-            return {
-                "request_id": req_id,
-                "task_id": None,
-                "session_id": session_id,
-                "state": TaskState.FAILED.value,
-                "success": False,
-                "retryable": False,
-                "error": "forbidden_scope: Principal lacks required 'chat' scope.",
-                "response": "Access denied: missing required 'chat' scope.",
-                "results": {},
-            }
-        sid = self._memory.ensure_session(principal.owner_id, session_id, title=prompt[:60])
-        history = self._memory.get_history(principal.owner_id, sid)
-        user_mem = self._memory.get_user_memory(principal.owner_id) if use_persistent_memory else []
-
-        ctx = RequestContext(
-            request_id=req_id,
-            owner_id=principal.owner_id,
-            session_id=sid,
-            prompt=prompt,
-            request_data=request_context or {},
-            session_history=history,
-            user_memory=user_mem,
-        )
+            return await asyncio.to_thread(self._scope_denied_response, principal, req_id, session_id)
 
         task_id = approved_task_id or f"task_{uuid.uuid4().hex[:12]}"
         approval_granted = approved_task_id is not None
+        sid, history, ctx = await asyncio.to_thread(
+            self._initialize_request_context,
+            principal=principal,
+            prompt=prompt,
+            session_id=session_id,
+            request_context=request_context,
+            req_id=req_id,
+            use_persistent_memory=use_persistent_memory,
+            task_id=task_id,
+            approval_granted=approval_granted,
+        )
 
-        if not approval_granted:
-            self._memory.add_message(principal.owner_id, sid, "user", {"prompt": prompt, "request_id": req_id})
-            self._save_task(
-                task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
-                intent="pending", state=TaskState.PENDING, risk_level="low",
-                requires_approval=False, approval_status=None, plan={}, results={},
-            )
-            self._save_task(
-                task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
-                intent="planning", state=TaskState.PLANNING, risk_level="low",
-                requires_approval=False, approval_status=None, plan={}, results={},
-            )
-
-        decision = self._intent_engine.classify(prompt)
-        plan = self._planner.build_plan(prompt, decision)
+        if approved_plan is not None:
+            plan = approved_plan
+            decision_lang = "en"
+        else:
+            decision = await asyncio.to_thread(self._intent_engine.classify, prompt, session_history=history)
+            plan = self._planner.build_plan(prompt, decision, principal=principal)
+            decision_lang = decision.language
+        if task_timeout_seconds is not None:
+            plan = plan.model_copy(update={"budget_timeout_seconds": max(0.05, float(task_timeout_seconds))})
         ctx.intent = plan.intent.value
 
         # Fast-path: Direct conversation (Ollama chat) or clarification/fallback (ZERO agent execution!)
@@ -639,74 +1114,35 @@ class Orchestrator:
                 if ollama_res.get("success") and ollama_res.get("response"):
                     reply_text = ollama_res["response"]
                 else:
-                    reply_text = self._offline_direct_reply(prompt, decision.language, ollama_res.get("message"))
+                    reply_text = self._offline_direct_reply(prompt, decision_lang, ollama_res.get("message"))
             else:
                 reply_text = plan.clarification_question or "Please clarify your request; no tools were executed."
-
-            final_state = TaskState.WAITING_FOR_APPROVAL if plan.requires_approval else TaskState.COMPLETED
-            self._save_task(
-                task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
-                intent=plan.intent.value, state=final_state, risk_level=plan.risk_level.value,
-                requires_approval=plan.requires_approval,
-                approval_status="pending" if plan.requires_approval else None,
-                plan=plan.model_dump(mode="json"), results={},
-            )
-            self._memory.add_message(principal.owner_id, sid, "assistant", {"task_id": task_id, "response": reply_text, "intent": plan.intent.value})
-            return self._build_response(req_id, task_id, sid, final_state, prompt, plan, [], {}, reply_text, ctx)
-
-        # Policy validation on every step
-        for step in plan.steps:
-            svc_cfg = self._dispatcher.get_service(step.assigned_agent_or_tool)
-            args = {"prompt": prompt, "workspace": svc_cfg["workspace"] if svc_cfg else None}
-            self._tool_registry.validate_arguments(step.assigned_agent_or_tool, args)
-            pol = self._policy.evaluate_tool_call(
+            return await asyncio.to_thread(
+                self._finalize_bypass_response,
                 principal=principal,
-                tool_name=step.assigned_agent_or_tool,
-                required_scope="chat",
-                risk_level=step.risk_level,
-                arguments=args,
+                req_id=req_id,
+                task_id=task_id,
+                sid=sid,
+                prompt=prompt,
+                plan=plan,
+                reply_text=reply_text,
                 approval_granted=approval_granted,
-                request_id=req_id,
+                ctx=ctx,
             )
-            if not pol.allowed:
-                if pol.requires_approval:
-                    self._save_task(
-                        task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
-                        intent=plan.intent.value, state=TaskState.WAITING_FOR_APPROVAL,
-                        risk_level=plan.risk_level.value, requires_approval=True,
-                        approval_status="pending", plan=plan.model_dump(mode="json"), results={},
-                    )
-                    msg = f"Approval required before executing '{step.assigned_agent_or_tool}': {pol.reason}"
-                    return self._build_response(
-                        req_id, task_id, sid, TaskState.WAITING_FOR_APPROVAL, prompt, plan,
-                        [self._step_summary(s, TaskState.WAITING_FOR_APPROVAL.value) for s in plan.steps],
-                        {}, msg, ctx,
-                    )
-                self._save_task(
-                    task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
-                    intent=plan.intent.value, state=TaskState.FAILED,
-                    risk_level=plan.risk_level.value, requires_approval=False,
-                    approval_status="denied_by_policy", plan=plan.model_dump(mode="json"),
-                    results={}, error=pol.reason,
-                )
-                return self._build_response(
-                    req_id, task_id, sid, TaskState.FAILED, prompt, plan,
-                    [self._step_summary(s, TaskState.FAILED.value, error=pol.reason) for s in plan.steps],
-                    {}, f"Blocked by security policy: {pol.reason}", ctx,
-                )
 
-        self._save_task(
-            task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
-            intent=plan.intent.value, state=TaskState.READY, risk_level=plan.risk_level.value,
-            requires_approval=plan.requires_approval, approval_status="approved" if approval_granted else None,
-            plan=plan.model_dump(mode="json"), results={},
+        early = await asyncio.to_thread(
+            self._validate_plan_and_policies,
+            principal=principal,
+            req_id=req_id,
+            task_id=task_id,
+            sid=sid,
+            prompt=prompt,
+            plan=plan,
+            approval_granted=approval_granted,
+            ctx=ctx,
         )
-        self._save_task(
-            task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
-            intent=plan.intent.value, state=TaskState.RUNNING, risk_level=plan.risk_level.value,
-            requires_approval=plan.requires_approval, approval_status="approved" if approval_granted else None,
-            plan=plan.model_dump(mode="json"), results={},
-        )
+        if early is not None:
+            return early
 
         cancel_evt = threading.Event()
         with self._cancel_lock:
@@ -717,6 +1153,10 @@ class Orchestrator:
         completed_ids: set[str] = set()
         failed_any = False
         cancelled_any = False
+        timed_out_any = False
+        budget_s = min(plan.budget_timeout_seconds, settings.max_task_timeout_seconds)
+        deadline = time.monotonic() + budget_s
+        step_sem = asyncio.Semaphore(max(1, settings.max_concurrent_steps))
 
         try:
             remaining = list(plan.steps)
@@ -724,49 +1164,68 @@ class Orchestrator:
                 if cancel_evt.is_set():
                     cancelled_any = True
                     break
+                if time.monotonic() >= deadline:
+                    timed_out_any = True
+                    cancel_evt.set()
+                    break
+
                 ready_batch = [s for s in remaining if all(dep in completed_ids for dep in s.dependencies)]
                 if not ready_batch:
                     failed_any = True
                     break
 
                 async def _dispatch_step(step: PlanStep) -> tuple[PlanStep, dict[str, Any], float]:
-                    t0 = time.monotonic()
-                    svc_cfg = self._dispatcher.get_service(step.assigned_agent_or_tool)
-                    payload = {
-                        "task_id": f"{task_id}:{step.step_id}",
-                        "prompt": prompt,
-                        "session_id": sid,
-                        "context": ctx.to_agent_payload_context(),
-                        "artifacts": ctx.artifacts,
-                        "workspace": svc_cfg["workspace"] if svc_cfg else None,
-                        "previous_results": {k: results_by_service[k] for k in results_by_service},
-                        "approved": approval_granted,
-                    }
-                    attempts = 1 + (step.max_retries if step.idempotent else 0)
-                    last_res: dict[str, Any] = {"success": False, "error": "dispatch_failed"}
-                    for _ in range(attempts):
-                        if cancel_evt.is_set():
-                            last_res = {"success": False, "status_code": 499, "error": "cancelled", "message": "Cancelled"}
-                            break
-                        last_res = await self._dispatcher.dispatch(
-                            step.assigned_agent_or_tool,
-                            payload,
-                            timeout=step.timeout_seconds,
-                            request_id=req_id,
+                    async with step_sem:
+                        t0 = time.monotonic()
+                        payload = self._build_step_payload(
+                            task_id=task_id,
+                            step=step,
+                            prompt=prompt,
+                            sid=sid,
+                            ctx=ctx,
+                            results_by_service=results_by_service,
+                            approval_granted=approval_granted,
                         )
-                        if last_res.get("success"):
-                            break
-                    return step, last_res, round((time.monotonic() - t0) * 1000.0, 2)
+                        attempts = 1 + (step.max_retries if step.idempotent else 0)
+                        last_res: dict[str, Any] = {"success": False, "error": "dispatch_failed"}
+                        for _ in range(attempts):
+                            if cancel_evt.is_set():
+                                last_res = {"success": False, "status_code": 499, "error": "cancelled", "message": "Cancelled"}
+                                break
+                            rem_budget = deadline - time.monotonic()
+                            if rem_budget <= 0:
+                                last_res = {"success": False, "status_code": 504, "error": "task_timeout", "message": "Task timeout budget exceeded."}
+                                break
+                            last_res = await self._dispatcher.dispatch(
+                                step.assigned_agent_or_tool,
+                                payload,
+                                timeout=min(step.timeout_seconds, max(0.5, rem_budget)),
+                                request_id=req_id,
+                                owner_id=principal.owner_id,
+                                task_id=task_id,
+                                job_id=job_id,
+                                trace_id=req_id,
+                            )
+                            if last_res.get("success"):
+                                break
+                        return step, last_res, round((time.monotonic() - t0) * 1000.0, 2)
 
                 batch_out = await asyncio.gather(*[_dispatch_step(s) for s in ready_batch])
                 for step, res, dur_ms in batch_out:
                     results_by_service[step.assigned_agent_or_tool] = res
                     ctx.set_step_result(step.step_id, res)
-                    # Register any real file artifacts produced by the agent
+                    if res.get("error") == "task_timeout":
+                        timed_out_any = True
                     data = res.get("data") if isinstance(res.get("data"), dict) else {}
                     for art_path in data.get("artifacts", []) if isinstance(data.get("artifacts"), list) else []:
                         if isinstance(art_path, str):
-                            rec = self._artifacts.register(principal.owner_id, art_path, session_id=sid, task_id=task_id)
+                            rec = await asyncio.to_thread(
+                                self._artifacts.register,
+                                principal.owner_id,
+                                art_path,
+                                session_id=sid,
+                                task_id=task_id,
+                            )
                             if rec:
                                 ctx.add_artifact(rec)
                     if res.get("success"):
@@ -781,52 +1240,24 @@ class Orchestrator:
                         )
 
                 remaining = [s for s in remaining if s.step_id not in {b[0].step_id for b in batch_out}]
-                if failed_any:
+                if failed_any or timed_out_any:
                     break
 
-            if cancelled_any:
-                final_state = TaskState.CANCELLED
-                final_text = "Task was cancelled."
-            elif failed_any:
-                final_state = TaskState.FAILED
-                final_text = self._synthesize_failure_text(results_by_service)
-            else:
-                self._save_task(
-                    task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
-                    intent=plan.intent.value, state=TaskState.VERIFYING, risk_level=plan.risk_level.value,
-                    requires_approval=plan.requires_approval, approval_status="approved" if approval_granted else None,
-                    plan=plan.model_dump(mode="json"), results=results_by_service,
-                )
-                all_verified = all(
-                    self._verify_step_result(results_by_service.get(s.assigned_agent_or_tool, {}))
-                    for s in plan.steps
-                )
-                final_state = TaskState.COMPLETED if all_verified else TaskState.FAILED
-                final_text = (
-                    self._synthesize_success_text(plan, results_by_service)
-                    if all_verified
-                    else "Result verification failed: downstream agent produced empty or invalid output."
-                )
-
-            self._save_task(
-                task_id=task_id, owner_id=principal.owner_id, session_id=sid, prompt=prompt,
-                intent=plan.intent.value, state=final_state, risk_level=plan.risk_level.value,
-                requires_approval=plan.requires_approval, approval_status="approved" if approval_granted else None,
-                plan=plan.model_dump(mode="json"), results=results_by_service,
-                error=None if final_state == TaskState.COMPLETED else final_text,
-            )
-            ordered_summaries = [
-                step_summaries.get(s.step_id, self._step_summary(s, TaskState.CANCELLED.value if cancelled_any else TaskState.PENDING.value))
-                for s in plan.steps
-            ]
-            self._memory.add_message(
-                principal.owner_id,
-                sid,
-                "assistant",
-                {"task_id": task_id, "state": final_state.value, "response": final_text, "intent": plan.intent.value},
-            )
-            return self._build_response(
-                req_id, task_id, sid, final_state, prompt, plan, ordered_summaries, results_by_service, final_text, ctx
+            return await asyncio.to_thread(
+                self._verify_and_finalize,
+                principal=principal,
+                req_id=req_id,
+                task_id=task_id,
+                sid=sid,
+                prompt=prompt,
+                plan=plan,
+                approval_granted=approval_granted,
+                cancelled_any=cancelled_any,
+                timed_out_any=timed_out_any,
+                failed_any=failed_any,
+                step_summaries=step_summaries,
+                results_by_service=results_by_service,
+                ctx=ctx,
             )
         finally:
             with self._cancel_lock:
@@ -839,30 +1270,24 @@ class Orchestrator:
         task_id: str,
         decision: str,
         step_runner: SyncStepRunner | None = None,
+        now: float | None = None,
     ) -> dict[str, Any]:
-        task = self.get_task(principal.owner_id, task_id)
-        if task is None:
-            raise KeyError(f"Task '{task_id}' not found.")
-        if task["state"] != TaskState.WAITING_FOR_APPROVAL.value:
-            raise ValueError(f"Task '{task_id}' is not waiting for approval (state={task['state']}).")
-
+        task, frozen_plan = self._consume_or_reject_approval(
+            principal=principal,
+            task_id=task_id,
+            decision=decision,
+            now=now,
+        )
         if decision == "reject":
-            self._save_task(
-                task_id=task_id, owner_id=principal.owner_id, session_id=task["session_id"],
-                prompt=task["prompt"], intent=task["intent"], state=TaskState.CANCELLED,
-                risk_level=task["risk_level"], requires_approval=True, approval_status="rejected",
-                plan=task["plan"], results=task["results"], error="Rejected by user.",
-            )
-            self._db.record_audit("task_approval", "rejected", owner_id=principal.owner_id, resource=task_id)
-            return self.get_task(principal.owner_id, task_id) or task
+            return task
 
-        self._db.record_audit("task_approval", "approved", owner_id=principal.owner_id, resource=task_id)
         return self.execute_sync(
             principal=principal,
             prompt=task["prompt"],
             session_id=task["session_id"],
             step_runner=step_runner,
             approved_task_id=task_id,
+            approved_plan=frozen_plan,
         )
 
     async def decide_approval_async(
@@ -872,30 +1297,26 @@ class Orchestrator:
         task_id: str,
         decision: str,
         request_id: str | None = None,
+        now: float | None = None,
     ) -> dict[str, Any]:
-        task = self.get_task(principal.owner_id, task_id)
-        if task is None:
-            raise KeyError(f"Task '{task_id}' not found.")
-        if task["state"] != TaskState.WAITING_FOR_APPROVAL.value:
-            raise ValueError(f"Task '{task_id}' is not waiting for approval (state={task['state']}).")
-
+        task, frozen_plan = await asyncio.to_thread(
+            self._consume_or_reject_approval,
+            principal=principal,
+            task_id=task_id,
+            decision=decision,
+            request_id=request_id,
+            now=now,
+        )
         if decision == "reject":
-            self._save_task(
-                task_id=task_id, owner_id=principal.owner_id, session_id=task["session_id"],
-                prompt=task["prompt"], intent=task["intent"], state=TaskState.CANCELLED,
-                risk_level=task["risk_level"], requires_approval=True, approval_status="rejected",
-                plan=task["plan"], results=task["results"], error="Rejected by user.",
-            )
-            self._db.record_audit("task_approval", "rejected", owner_id=principal.owner_id, request_id=request_id, resource=task_id)
-            return self.get_task(principal.owner_id, task_id) or task
+            return task
 
-        self._db.record_audit("task_approval", "approved", owner_id=principal.owner_id, request_id=request_id, resource=task_id)
         return await self.execute_async(
             principal=principal,
             prompt=task["prompt"],
             session_id=task["session_id"],
             request_id=request_id,
             approved_task_id=task_id,
+            approved_plan=frozen_plan,
         )
 
     # --- Helpers ---
@@ -982,6 +1403,9 @@ class Orchestrator:
         results: dict[str, dict[str, Any]],
         response_text: str,
         ctx: RequestContext,
+        *,
+        approval_id: str | None = None,
+        approval_expires_at: float | None = None,
     ) -> dict[str, Any]:
         return {
             "request_id": request_id,
@@ -994,6 +1418,8 @@ class Orchestrator:
             "confidence": plan.confidence,
             "risk_level": plan.risk_level.value,
             "requires_approval": plan.requires_approval,
+            "approval_id": approval_id,
+            "approval_expires_at": approval_expires_at,
             "plan": [s.assigned_agent_or_tool for s in plan.steps],
             "steps": steps,
             "results": results,
