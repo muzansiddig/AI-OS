@@ -34,6 +34,7 @@ class ServiceDefinitionSchema(BaseModel):
     port: int = Field(..., ge=1, le=65535)
     host: str = Field(default="127.0.0.1", min_length=1, max_length=128)
     endpoint_url: str | None = Field(default=None, max_length=256)
+    binding_env: str | None = Field(default=None, max_length=64)
     workspace: str = Field(..., min_length=1, max_length=512)
     capabilities: list[str] = Field(default_factory=list)
     description: str = Field(default="", max_length=500)
@@ -91,14 +92,19 @@ class ServiceConfig:
     last_check: float | None = None
     host: str = "127.0.0.1"
     endpoint_url: str | None = None
+    binding_env: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
-    url: str = field(init=False)
 
-    def __post_init__(self) -> None:
+    @property
+    def url(self) -> str:
+        """Resolve service URL dynamically at runtime (Vercel service binding -> explicit endpoint -> local host:port)."""
+        if self.binding_env:
+            bound = os.getenv(self.binding_env, "").strip()
+            if bound:
+                return bound.rstrip("/")
         if self.endpoint_url:
-            self.url = self.endpoint_url.rstrip("/")
-        else:
-            self.url = f"http://{self.host}:{self.port}"
+            return self.endpoint_url.rstrip("/")
+        return f"http://{self.host}:{self.port}"
 
 
 class ServiceRegistry:
@@ -133,6 +139,7 @@ class ServiceRegistry:
                 requires_approval_for_write=True,
                 supports_cancellation=True,
                 enabled=True,
+                binding_env="OPEN_INTERPRETER_URL",
             ),
             "browser_use": ServiceConfig(
                 name="browser_use",
@@ -147,6 +154,7 @@ class ServiceRegistry:
                 requires_approval_for_write=False,
                 supports_cancellation=True,
                 enabled=True,
+                binding_env="BROWSER_USE_URL",
             ),
             "openhands": ServiceConfig(
                 name="openhands",
@@ -161,6 +169,7 @@ class ServiceRegistry:
                 requires_approval_for_write=False,
                 supports_cancellation=True,
                 enabled=True,
+                binding_env="OPENHANDS_URL",
             ),
             "crewai": ServiceConfig(
                 name="crewai",
@@ -175,6 +184,7 @@ class ServiceRegistry:
                 requires_approval_for_write=False,
                 supports_cancellation=True,
                 enabled=True,
+                binding_env="CREWAI_URL",
             ),
             "autogpt": ServiceConfig(
                 name="autogpt",
@@ -189,6 +199,7 @@ class ServiceRegistry:
                 requires_approval_for_write=False,
                 supports_cancellation=True,
                 enabled=True,
+                binding_env="AUTOGPT_URL",
             ),
         }
 
@@ -234,6 +245,7 @@ class ServiceRegistry:
                 port=item.port,
                 host=item.host,
                 endpoint_url=item.endpoint_url,
+                binding_env=item.binding_env,
                 workspace=item.workspace,
                 capabilities=list(item.capabilities),
                 description=item.description,

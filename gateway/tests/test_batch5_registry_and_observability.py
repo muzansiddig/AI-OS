@@ -204,3 +204,42 @@ def test_aud016_expanded_metrics_prometheus_and_otel_span_hook():
     assert "ai_os_job_cancellations_total 1" in prom
     assert 'ai_os_failures_total{error_class="timeout"} 2' in prom
     assert "ai_os_model_prompt_tokens_total 300" in prom
+
+
+def test_vercel_multi_service_bindings_resolve_dynamically_at_runtime(monkeypatch):
+    reg = ServiceRegistry()
+    # Local default falls back to 127.0.0.1:<port>
+    assert reg.get_service("autogpt").url.startswith("http://127.0.0.1:")
+    assert reg.get_service("open_interpreter").url.startswith("http://127.0.0.1:")
+
+    # Injecting Vercel runtime binding env vars resolves dynamically without recreating ServiceRegistry
+    monkeypatch.setenv("AUTOGPT_URL", "https://autogpt-internal.vercel.internal/")
+    monkeypatch.setenv("OPEN_INTERPRETER_URL", "https://oi-internal.vercel.internal")
+    monkeypatch.setenv("BROWSER_USE_URL", "https://bu-internal.vercel.internal")
+    monkeypatch.setenv("OPENHANDS_URL", "https://oh-internal.vercel.internal")
+    monkeypatch.setenv("CREWAI_URL", "https://crew-internal.vercel.internal")
+
+    assert reg.get_service("autogpt").url == "https://autogpt-internal.vercel.internal"
+    assert reg.get_service("open_interpreter").url == "https://oi-internal.vercel.internal"
+    assert reg.get_service("browser_use").url == "https://bu-internal.vercel.internal"
+    assert reg.get_service("openhands").url == "https://oh-internal.vercel.internal"
+    assert reg.get_service("crewai").url == "https://crew-internal.vercel.internal"
+
+    # Verify vercel.json multi-services contract
+    vj = json.loads((GATEWAY_DIR.parent / "vercel.json").read_text(encoding="utf-8"))
+    assert "services" in vj and "functions" not in vj
+    assert set(vj["services"].keys()) == {
+        "gateway",
+        "autogpt",
+        "browser-use",
+        "crewai",
+        "open-interpreter",
+        "openhands",
+    }
+    bindings = {b["service"]: b for b in vj["services"]["gateway"]["bindings"]}
+    assert bindings["open-interpreter"]["env"] == "OPEN_INTERPRETER_URL"
+    assert bindings["browser-use"]["env"] == "BROWSER_USE_URL"
+    assert bindings["openhands"]["env"] == "OPENHANDS_URL"
+    assert bindings["crewai"]["env"] == "CREWAI_URL"
+    assert bindings["autogpt"]["env"] == "AUTOGPT_URL"
+    assert vj["rewrites"] == [{"source": "/(.*)", "destination": {"service": "gateway"}}]

@@ -3,7 +3,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 _custom_ws = os.getenv("AI_OS_WORKSPACE_DIR", "").strip()
-WORKSPACE = Path(_custom_ws).resolve() if _custom_ws else (ROOT / "workspace")
+if _custom_ws:
+    WORKSPACE = Path(_custom_ws).resolve()
+elif os.getenv("VERCEL"):
+    WORKSPACE = Path("/tmp/ai_os_workspace").resolve()
+else:
+    WORKSPACE = ROOT / "workspace"
 PROJECTS = WORKSPACE / "projects"
 DOWNLOADS = WORKSPACE / "downloads"
 UPLOADS = WORKSPACE / "uploads"

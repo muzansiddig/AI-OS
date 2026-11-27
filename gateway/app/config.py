@@ -106,8 +106,12 @@ class GatewaySettings:
         )
 
         # Internal runtime data directory kept strictly OUTSIDE user workspace/ (P0.2)
+        # On Vercel serverless functions, /var/task is read-only so default to /tmp/ai_os_runtime
+        default_runtime_dir = (
+            "/tmp/ai_os_runtime" if os.getenv("VERCEL") else str(ROOT_DIR / "runtime_data")
+        )
         self.runtime_data_dir: Path = Path(
-            os.getenv("AI_OS_RUNTIME_DATA_DIR", str(ROOT_DIR / "runtime_data"))
+            os.getenv("AI_OS_RUNTIME_DATA_DIR", default_runtime_dir)
         ).resolve()
 
         # Memory & persistence (default DB relocated outside workspace/ so workspace tools cannot read it)

@@ -1,14 +1,69 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "functions": {
-    "api/index.py": {
-      "includeFiles": "{gateway/app/**,skills/**}"
+  "services": {
+    "gateway": {
+      "root": "gateway",
+      "framework": "fastapi",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "open-interpreter",
+          "format": "url",
+          "env": "OPEN_INTERPRETER_URL"
+        },
+        {
+          "type": "service",
+          "service": "browser-use",
+          "format": "url",
+          "env": "BROWSER_USE_URL"
+        },
+        {
+          "type": "service",
+          "service": "openhands",
+          "format": "url",
+          "env": "OPENHANDS_URL"
+        },
+        {
+          "type": "service",
+          "service": "crewai",
+          "format": "url",
+          "env": "CREWAI_URL"
+        },
+        {
+          "type": "service",
+          "service": "autogpt",
+          "format": "url",
+          "env": "AUTOGPT_URL"
+        }
+      ]
+    },
+    "autogpt": {
+      "root": "services/autogpt",
+      "framework": "fastapi"
+    },
+    "browser-use": {
+      "root": "services/browser-use",
+      "framework": "fastapi"
+    },
+    "crewai": {
+      "root": "services/crewai",
+      "framework": "fastapi"
+    },
+    "open-interpreter": {
+      "root": "services/open-interpreter",
+      "framework": "fastapi"
+    },
+    "openhands": {
+      "root": "services/openhands",
+      "framework": "fastapi"
     }
   },
   "rewrites": [
     {
       "source": "/(.*)",
-      "destination": "/api/index.py"
+      "destination": {
+        "service": "gateway"
+      }
     }
   ]
 }

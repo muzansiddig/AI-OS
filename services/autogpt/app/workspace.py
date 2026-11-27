@@ -1,9 +1,11 @@
+import os
 from pathlib import Path
 
 SERVICE_ROOT = Path(__file__).resolve().parents[1]
+_BASE = Path("/tmp/ai_os_workspace/autogpt") if os.getenv("VERCEL") else SERVICE_ROOT
 
-OUTPUTS = SERVICE_ROOT / "outputs"
+OUTPUTS = _BASE / "outputs"
 OUTPUTS.mkdir(parents=True, exist_ok=True)
 
-DEFAULT_WORKSPACE = SERVICE_ROOT / "workspace"
+DEFAULT_WORKSPACE = _BASE / "workspace"
 DEFAULT_WORKSPACE.mkdir(parents=True, exist_ok=True)

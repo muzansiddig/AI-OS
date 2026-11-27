@@ -26,7 +26,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ALLOWED_WORKSPACE_ROOT = (REPO_ROOT / "workspace").resolve()
+_custom_ws = os.getenv("AI_OS_WORKSPACE_DIR", "").strip()
+if _custom_ws:
+    ALLOWED_WORKSPACE_ROOT = Path(_custom_ws).resolve()
+elif os.getenv("VERCEL"):
+    ALLOWED_WORKSPACE_ROOT = Path("/tmp/ai_os_workspace").resolve()
+else:
+    ALLOWED_WORKSPACE_ROOT = (REPO_ROOT / "workspace").resolve()
 
 PROTECTED_PARTS = {".git", ".env", ".ssh", ".aws", ".gnupg", ".kube"}
 _URL_RE = re.compile(r"(?:[a-zA-Z][a-zA-Z0-9+.-]*://[^\s\"'<>)\]]+)")
@@ -67,7 +73,10 @@ class ServiceRuntimeGuard:
 
     def __init__(self, service_name: str, default_workspace: Path, max_concurrency: int = 1) -> None:
         self.service_name = service_name
-        self.default_workspace = default_workspace.resolve()
+        resolved_ws = default_workspace.resolve()
+        if os.getenv("VERCEL") and not str(resolved_ws).startswith("/tmp"):
+            resolved_ws = (ALLOWED_WORKSPACE_ROOT / service_name).resolve()
+        self.default_workspace = resolved_ws
         self.default_workspace.mkdir(parents=True, exist_ok=True)
         self.max_concurrency = max(1, max_concurrency)
         self._lock = threading.Lock()
