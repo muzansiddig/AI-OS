@@ -1,3 +1,13 @@
+---
+title: AI-OS
+emoji: 🧠
+colorFrom: indigo
+colorTo: blue
+sdk: docker
+app_port: 8000
+pinned: false
+---
+
 # AI-OS — Autonomous Agentic Multi-Agent Agency Platform (Local-First)
 
 AI-OS is a local-first, security-hardened multi-agent orchestration and agency platform built on Python, FastAPI, SQLite (WAL mode), and local Ollama inference.
