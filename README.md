@@ -99,6 +99,6 @@ python scripts/benchmark_local.py
 
 ## Author & License
 
-**Author:** Muzan Siddig — https://github.com/muzansiddig/AI-OS  
+**Author:** Muzan Ali— https://github.com/muzansiddig/AI-OS  
 **License:** Add your chosen license (e.g. MIT) before publishing.  
 **Disclaimer:** Do not enable unrestricted host execution or expose local services to the public internet without verified OS container isolation and deployment security review.
