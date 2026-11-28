@@ -3,26 +3,33 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AI-OS V2 — Local Operations Dashboard</title>
+  <title>AI-OS V2 — Operations Dashboard</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-dot"></span>
+        <span class="brand-dot" id="brandDot"></span>
         <h1>AI-OS V2</h1>
-        <span class="badge badge-neutral" id="sandboxBadge">Checking sandbox...</span>
-        <span class="badge badge-neutral" id="rssBadge">RAM: --</span>
+        <span class="badge badge-neutral" id="sandboxBadge" title="Execution sandbox mode">Sandbox: Checking...</span>
+        <span class="badge badge-neutral" id="llmBadge" title="Language model backend status">LLM: Checking...</span>
+        <span class="badge badge-neutral" id="rssBadge" title="Gateway process memory">RAM: --</span>
         <button id="killSwitchBtn" class="btn btn-sm btn-danger" title="Emergency Execution Kill Switch">Kill Switch: OFF</button>
         <button id="desktopEStopBtn" class="btn btn-sm btn-estop hidden" title="Immediate Desktop Control Emergency Stop">توقف كل التحكم</button>
       </div>
       <div class="auth-bar">
-        <input type="password" id="apiKeyInput" placeholder="Bearer / API Key (AI_OS_API_KEY)" autocomplete="off" />
+        <input type="password" id="apiKeyInput" placeholder="Bearer / API Key (AI_OS_API_KEY)" autocomplete="off" aria-label="API Key" />
         <button id="connectBtn" class="btn btn-primary">Connect</button>
+        <button id="disconnectBtn" class="btn btn-sm hidden" title="Disconnect and clear saved session key">Disconnect</button>
         <span class="auth-status" id="authStatus">Disconnected</span>
       </div>
     </header>
+
+    <div id="statusBanner" class="status-banner hidden" role="status" aria-live="polite">
+      <span id="statusBannerText"></span>
+      <button id="statusBannerClose" class="btn btn-sm" aria-label="Dismiss notice">x</button>
+    </div>
 
     <div class="workspace-grid">
       <aside class="sidebar">
@@ -31,7 +38,9 @@
             <h2>Sessions</h2>
             <button id="newSessionBtn" class="btn btn-sm">+ New</button>
           </div>
-          <ul id="sessionList" class="item-list"></ul>
+          <ul id="sessionList" class="item-list">
+            <li class="muted-note">Connect with your API key to view or create sessions.</li>
+          </ul>
         </section>
 
         <section class="panel">
@@ -39,7 +48,9 @@
             <h2>Agents &amp; Breakers</h2>
             <button id="refreshAgentsBtn" class="btn btn-sm">Refresh</button>
           </div>
-          <ul id="agentList" class="item-list"></ul>
+          <ul id="agentList" class="item-list">
+            <li class="muted-note">Connect to inspect registered agent services.</li>
+          </ul>
         </section>
 
         <section class="panel">
@@ -76,13 +87,13 @@
 
         <div id="messageFeed" class="message-feed">
           <div class="empty-state">
-            Enter your local API key above and submit a prompt in English or Arabic.
+            Enter your API key (<code>AI_OS_API_KEY</code>) above and click <strong>Connect</strong> to start chatting in English or Arabic.
             Toggle "Run as Async Job" for long-running background execution with retries &amp; DLQ.
           </div>
         </div>
 
         <form id="chatForm" class="chat-composer">
-          <textarea id="promptInput" rows="2" placeholder="Ask a question, request code, research a topic, or describe a multi-step task..." required></textarea>
+          <textarea id="promptInput" rows="2" placeholder="Ask a question, request code, research a topic, or describe a multi-step task... (Enter to send, Shift+Enter for new line)" required></textarea>
           <button type="submit" id="sendBtn" class="btn btn-primary">Send</button>
         </form>
       </main>
@@ -105,14 +116,18 @@
               <h2>Tasks &amp; Approvals</h2>
               <button id="refreshTasksBtn" class="btn btn-sm">Refresh</button>
             </div>
-            <div id="taskList" class="task-list"></div>
+            <div id="taskList" class="task-list">
+              <div class="muted-note">Connect to inspect tasks and pending approvals.</div>
+            </div>
           </div>
           <div class="panel">
             <div class="panel-header">
               <h2>Artifacts</h2>
               <button id="refreshArtifactsBtn" class="btn btn-sm">Refresh</button>
             </div>
-            <ul id="artifactList" class="item-list"></ul>
+            <ul id="artifactList" class="item-list">
+              <li class="muted-note">Connect to browse generated artifacts.</li>
+            </ul>
           </div>
         </section>
 
@@ -131,14 +146,18 @@
               </select>
               <button id="runAgencyBtn" class="btn btn-sm btn-primary">Launch</button>
             </div>
-            <input type="text" id="agencyObjectiveInput" placeholder="Enter multi-agent objective..." style="width:100%;margin-bottom:8px;background:var(--bg);border:1px solid var(--border);color:var(--text);padding:6px;border-radius:6px;font-size:12px;" />
-            <div id="agencyRunsList" class="task-list"></div>
+            <input type="text" id="agencyObjectiveInput" class="full-input" placeholder="Enter multi-agent objective..." />
+            <div id="agencyRunsList" class="task-list">
+              <div class="muted-note">Connect to launch or inspect multi-agent runs.</div>
+            </div>
           </div>
           <div class="panel">
             <div class="panel-header">
               <h2>14 Specialist Agents</h2>
             </div>
-            <ul id="specialistList" class="item-list"></ul>
+            <ul id="specialistList" class="item-list">
+              <li class="muted-note">Connect to view specialist agents.</li>
+            </ul>
           </div>
         </section>
 
@@ -148,7 +167,9 @@
               <h2>Decision Intelligence Audit</h2>
               <button id="refreshDecisionsBtn" class="btn btn-sm">Refresh</button>
             </div>
-            <div id="decisionsList" class="task-list"></div>
+            <div id="decisionsList" class="task-list">
+              <div class="muted-note">Connect to audit hybrid routing &amp; policy decisions.</div>
+            </div>
           </div>
         </section>
 
@@ -158,13 +179,17 @@
               <h2>Async Job Monitor</h2>
               <button id="refreshJobsBtn" class="btn btn-sm">Refresh</button>
             </div>
-            <div id="jobList" class="task-list"></div>
+            <div id="jobList" class="task-list">
+              <div class="muted-note">Connect to monitor queued &amp; running jobs.</div>
+            </div>
           </div>
           <div class="panel">
             <div class="panel-header">
               <h2>Dead-Letter Queue (DLQ)</h2>
             </div>
-            <div id="dlqList" class="task-list"></div>
+            <div id="dlqList" class="task-list">
+              <div class="muted-note">No dead-lettered jobs.</div>
+            </div>
           </div>
         </section>
 
@@ -193,13 +218,17 @@
             <div class="panel-header">
               <h2>Desktop Sessions &amp; Approvals</h2>
             </div>
-            <div id="desktopSessionsList" class="task-list"></div>
+            <div id="desktopSessionsList" class="task-list">
+              <div class="muted-note">Connect to inspect owner-delegated desktop sessions.</div>
+            </div>
           </div>
           <div class="panel">
             <div class="panel-header">
               <h2>Executed Steps &amp; Failure Reason</h2>
             </div>
-            <div id="desktopStepsList" class="task-list"></div>
+            <div id="desktopStepsList" class="task-list">
+              <div class="muted-note">Connect to inspect audited desktop action steps.</div>
+            </div>
           </div>
         </section>
 
@@ -210,7 +239,9 @@
               <button id="refreshWorkspaceBtn" class="btn btn-sm">Root</button>
             </div>
             <div id="workspacePath" class="muted-note">workspace/</div>
-            <ul id="workspaceList" class="item-list"></ul>
+            <ul id="workspaceList" class="item-list">
+              <li class="muted-note">Connect to browse owner-isolated workspace files.</li>
+            </ul>
             <pre id="workspacePreview" class="code-preview"></pre>
           </div>
         </section>
@@ -227,7 +258,9 @@
             <div class="panel-header">
               <h2>Audit &amp; Execution Logs</h2>
             </div>
-            <ul id="auditList" class="item-list"></ul>
+            <ul id="auditList" class="item-list">
+              <li class="muted-note">Connect to inspect security &amp; execution audit logs.</li>
+            </ul>
           </div>
         </section>
 

@@ -6,9 +6,105 @@ const state = {
   activeDesktopSessionId: null,
   connected: false,
   workspacePath: "",
+  noticeTimer: null,
+  readiness: null,
 };
 
 const el = (id) => document.getElementById(id);
+
+function showNotice(message, level = "info", { autoHideMs = 0 } = {}) {
+  const banner = el("statusBanner");
+  const textEl = el("statusBannerText");
+  if (!banner || !textEl) return;
+  if (state.noticeTimer) {
+    clearTimeout(state.noticeTimer);
+    state.noticeTimer = null;
+  }
+  textEl.textContent = String(message || "");
+  banner.className = `status-banner banner-${level}`;
+  if (autoHideMs > 0) {
+    state.noticeTimer = setTimeout(() => {
+      banner.classList.add("hidden");
+    }, autoHideMs);
+  }
+}
+
+function hideNotice() {
+  const banner = el("statusBanner");
+  if (banner) banner.classList.add("hidden");
+}
+
+function requireConnected(actionLabel = "perform this action") {
+  if (state.connected) return true;
+  showNotice(`Connect with your API key above to ${actionLabel}.`, "warn", { autoHideMs: 5000 });
+  const keyInput = el("apiKeyInput");
+  if (keyInput) keyInput.focus();
+  return false;
+}
+
+function safeRun(actionLabel, fn, { requireAuth = true } = {}) {
+  return async (...args) => {
+    if (requireAuth && !requireConnected(actionLabel)) return;
+    try {
+      return await fn(...args);
+    } catch (err) {
+      showNotice(`${actionLabel} failed: ${err.message || err}`, "error", { autoHideMs: 7000 });
+    }
+  };
+}
+
+async function loadPublicReadiness() {
+  const sbBadge = el("sandboxBadge");
+  const llmBadge = el("llmBadge");
+  const brandDot = el("brandDot");
+  try {
+    const res = await fetch("/ready");
+    const data = await res.json().catch(() => ({}));
+    state.readiness = data;
+    if (brandDot && data.ready) brandDot.classList.add("online");
+
+    const sbBackend = (data.sandbox && data.sandbox.backend) || "restricted";
+    if (sbBadge) {
+      sbBadge.textContent = `Sandbox: ${sbBackend}`;
+      sbBadge.className = "badge badge-neutral";
+    }
+
+    const llm = data.ollama || {};
+    if (llmBadge) {
+      if (llm.connected) {
+        const label = llm.model || (Array.isArray(llm.models) && llm.models[0]) || llm.provider || "Connected";
+        llmBadge.textContent = `LLM: ${label}`;
+        llmBadge.className = "badge badge-online";
+      } else {
+        llmBadge.textContent = "LLM: Offline";
+        llmBadge.className = "badge badge-warn";
+        llmBadge.title = `Model endpoint unreachable (${llm.url || "local Ollama"}). Configure GEMINI_API_KEY / OPENAI_API_KEY or start local Ollama.`;
+      }
+    }
+
+    if (!state.connected) {
+      if (data.deployment_mode === "vercel_serverless" && !data.auth_configured) {
+        showNotice(
+          "Cloud deployment detected: set AI_OS_API_KEY (and GEMINI_API_KEY or OPENAI_API_KEY for cloud chat) in Vercel Environment Variables, then redeploy and click Connect.",
+          "warn"
+        );
+      } else if (!llm.connected) {
+        showNotice(
+          "Gateway is healthy (Schema v" +
+            ((data.database && data.database.schema_version) || 10) +
+            "), but the LLM backend is offline. Start local Ollama or set GEMINI_API_KEY / OPENAI_API_KEY to enable chat.",
+          "info"
+        );
+      }
+    }
+  } catch (_err) {
+    if (sbBadge) sbBadge.textContent = "Sandbox: Unknown";
+    if (llmBadge) {
+      llmBadge.textContent = "LLM: Unavailable";
+      llmBadge.className = "badge badge-warn";
+    }
+  }
+}
 
 function authHeaders() {
   return {
@@ -47,17 +143,41 @@ function setupTabs() {
       document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
-      el(`tab-${btn.dataset.tab}`).classList.add("active");
+      const panel = el(`tab-${btn.dataset.tab}`);
+      if (panel) panel.classList.add("active");
     });
   });
 }
 
+function disconnect() {
+  sessionStorage.removeItem("ai_os_api_key");
+  state.apiKey = "";
+  state.connected = false;
+  state.activeSessionId = null;
+  state.activeDesktopSessionId = null;
+  if (el("apiKeyInput")) el("apiKeyInput").value = "";
+  if (el("authStatus")) {
+    el("authStatus").textContent = "Disconnected";
+    el("authStatus").className = "auth-status";
+  }
+  if (el("disconnectBtn")) el("disconnectBtn").classList.add("hidden");
+  if (el("desktopEStopBtn")) el("desktopEStopBtn").classList.add("hidden");
+  showNotice("Disconnected and cleared session API key.", "info", { autoHideMs: 4000 });
+}
+
 async function connect() {
-  state.apiKey = el("apiKeyInput").value.trim();
+  const input = el("apiKeyInput");
+  const btn = el("connectBtn");
+  state.apiKey = (input ? input.value : state.apiKey).trim();
   if (!state.apiKey) {
     el("authStatus").textContent = "API key required";
     el("authStatus").className = "auth-status";
+    showNotice("Enter your AI_OS_API_KEY in the top-right box first.", "warn", { autoHideMs: 5000 });
     return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Connecting...";
   }
   sessionStorage.setItem("ai_os_api_key", state.apiKey);
   try {
@@ -65,8 +185,12 @@ async function connect() {
     state.connected = true;
     el("authStatus").textContent = `Connected (${sec.principal})`;
     el("authStatus").className = "auth-status connected";
-    el("sandboxBadge").textContent = `Sandbox: ${sec.sandbox.backend}`;
-    await Promise.all([
+    if (el("disconnectBtn")) el("disconnectBtn").classList.remove("hidden");
+    if (el("sandboxBadge") && sec.sandbox) {
+      el("sandboxBadge").textContent = `Sandbox: ${sec.sandbox.backend}`;
+    }
+    hideNotice();
+    await Promise.allSettled([
       loadSessions(),
       loadAgents(),
       loadAgency(),
@@ -78,11 +202,23 @@ async function connect() {
       loadMetricsAndLogs(),
       loadConfig(),
       loadDesktopControl(),
+      loadDecisions(),
+      syncKillSwitch(),
+      loadPublicReadiness(),
     ]);
+    showNotice(`Connected as ${sec.principal}.`, "success", { autoHideMs: 3500 });
   } catch (err) {
     state.connected = false;
-    el("authStatus").textContent = `Auth failed: ${err.message}`;
+    sessionStorage.removeItem("ai_os_api_key");
+    el("authStatus").textContent = `Auth failed`;
     el("authStatus").className = "auth-status";
+    if (el("disconnectBtn")) el("disconnectBtn").classList.add("hidden");
+    showNotice(`Authentication failed: ${err.message}`, "error", { autoHideMs: 7000 });
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Connect";
+    }
   }
 }
 
@@ -228,7 +364,7 @@ async function launchAgencyRun() {
     el("agencyObjectiveInput").value = "";
     await Promise.all([loadAgency(), loadArtifacts(), loadWorkspace(""), loadMetricsAndLogs()]);
   } catch (err) {
-    alert(`Agency run failed: ${err.message}`);
+    showNotice(`Agency run failed: ${err.message}`, "error", { autoHideMs: 7000 });
   } finally {
     el("runAgencyBtn").disabled = false;
   }
@@ -444,15 +580,13 @@ function renderMemoryList(items) {
 
 async function sendPrompt(ev) {
   ev.preventDefault();
-  if (!state.connected) {
-    alert("Connect with your local API key first.");
-    return;
-  }
+  if (!requireConnected("send prompts")) return;
   const input = el("promptInput");
   const prompt = input.value.trim();
   if (!prompt) return;
   input.value = "";
   el("sendBtn").disabled = true;
+  el("sendBtn").textContent = "Sending...";
 
   try {
     if (el("asyncJobToggle").checked) {
@@ -465,7 +599,8 @@ async function sendPrompt(ev) {
       note.className = "msg msg-assistant";
       note.textContent = `Enqueued background job ${job.job_id} (state: ${job.state}, trace: ${job.trace_id}). Inspect progress in the Jobs tab.`;
       feed.appendChild(note);
-      await Promise.all([loadJobs(), loadMetricsAndLogs()]);
+      feed.scrollTop = feed.scrollHeight;
+      await Promise.allSettled([loadJobs(), loadMetricsAndLogs()]);
     } else {
       const res = await apiFetch("/chat", {
         method: "POST",
@@ -480,7 +615,9 @@ async function sendPrompt(ev) {
       el("activeSessionId").textContent = res.session_id;
       const msgs = await apiFetch(`/sessions/${encodeURIComponent(res.session_id)}/messages`);
       renderMessages(msgs.messages);
-      await Promise.all([loadSessions(), loadTasks(), loadArtifacts(), loadMetricsAndLogs()]);
+      const feed = el("messageFeed");
+      if (feed) feed.scrollTop = feed.scrollHeight;
+      await Promise.allSettled([loadSessions(), loadTasks(), loadArtifacts(), loadMetricsAndLogs()]);
     }
   } catch (err) {
     const feed = el("messageFeed");
@@ -488,8 +625,10 @@ async function sendPrompt(ev) {
     errDiv.className = "msg msg-assistant";
     errDiv.textContent = `Error: ${err.message}`;
     feed.appendChild(errDiv);
+    feed.scrollTop = feed.scrollHeight;
   } finally {
     el("sendBtn").disabled = false;
+    el("sendBtn").textContent = "Send";
   }
 }
 
@@ -766,36 +905,57 @@ async function loadDesktopControl() {
 }
 
 setupTabs();
-el("connectBtn").addEventListener("click", async () => {
-  await connect();
-  if (state.connected) {
-    await Promise.all([loadDecisions(), syncKillSwitch()]);
-  }
-});
-el("newSessionBtn").addEventListener("click", createSession);
-el("refreshAgentsBtn").addEventListener("click", loadAgents);
-el("refreshAgencyBtn").addEventListener("click", loadAgency);
-if (el("refreshDecisionsBtn")) el("refreshDecisionsBtn").addEventListener("click", loadDecisions);
-if (el("killSwitchBtn")) el("killSwitchBtn").addEventListener("click", toggleKillSwitch);
-if (el("refreshDesktopBtn")) el("refreshDesktopBtn").addEventListener("click", loadDesktopControl);
-if (el("desktopEStopBtn")) el("desktopEStopBtn").addEventListener("click", () => triggerDesktopEStop());
-if (el("desktopTabEStopBtn")) el("desktopTabEStopBtn").addEventListener("click", () => triggerDesktopEStop());
-el("runAgencyBtn").addEventListener("click", launchAgencyRun);
-el("refreshTasksBtn").addEventListener("click", loadTasks);
-el("refreshJobsBtn").addEventListener("click", loadJobs);
-el("refreshArtifactsBtn").addEventListener("click", loadArtifacts);
-el("refreshWorkspaceBtn").addEventListener("click", () => loadWorkspace(""));
-el("refreshMetricsBtn").addEventListener("click", loadMetricsAndLogs);
-el("refreshConfigBtn").addEventListener("click", loadConfig);
-el("memorySearchBtn").addEventListener("click", searchMemory);
-el("clearMemoryBtn").addEventListener("click", async () => {
-  await apiFetch("/memory", { method: "DELETE" });
-  state.activeSessionId = null;
-  el("messageFeed").innerHTML = '<div class="empty-state">Memory cleared.</div>';
-  await Promise.all([loadSessions(), loadMemory()]);
-});
-el("chatForm").addEventListener("submit", sendPrompt);
+if (el("statusBannerClose")) el("statusBannerClose").addEventListener("click", hideNotice);
+if (el("connectBtn")) el("connectBtn").addEventListener("click", connect);
+if (el("disconnectBtn")) el("disconnectBtn").addEventListener("click", disconnect);
+if (el("apiKeyInput")) {
+  el("apiKeyInput").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      connect();
+    }
+  });
+}
+if (el("promptInput")) {
+  el("promptInput").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey) {
+      ev.preventDefault();
+      if (el("chatForm")) el("chatForm").requestSubmit();
+    }
+  });
+}
 
+if (el("newSessionBtn")) el("newSessionBtn").addEventListener("click", safeRun("create a session", createSession));
+if (el("refreshAgentsBtn")) el("refreshAgentsBtn").addEventListener("click", safeRun("refresh agents", loadAgents));
+if (el("refreshAgencyBtn")) el("refreshAgencyBtn").addEventListener("click", safeRun("refresh agency runs", loadAgency));
+if (el("refreshDecisionsBtn")) el("refreshDecisionsBtn").addEventListener("click", safeRun("refresh decisions", loadDecisions));
+if (el("killSwitchBtn")) el("killSwitchBtn").addEventListener("click", safeRun("toggle kill switch", toggleKillSwitch));
+if (el("refreshDesktopBtn")) el("refreshDesktopBtn").addEventListener("click", safeRun("refresh desktop control", loadDesktopControl));
+if (el("desktopEStopBtn")) el("desktopEStopBtn").addEventListener("click", safeRun("trigger desktop E-Stop", () => triggerDesktopEStop()));
+if (el("desktopTabEStopBtn")) el("desktopTabEStopBtn").addEventListener("click", safeRun("trigger desktop E-Stop", () => triggerDesktopEStop()));
+if (el("runAgencyBtn")) el("runAgencyBtn").addEventListener("click", safeRun("launch agency run", launchAgencyRun));
+if (el("refreshTasksBtn")) el("refreshTasksBtn").addEventListener("click", safeRun("refresh tasks", loadTasks));
+if (el("refreshJobsBtn")) el("refreshJobsBtn").addEventListener("click", safeRun("refresh jobs", loadJobs));
+if (el("refreshArtifactsBtn")) el("refreshArtifactsBtn").addEventListener("click", safeRun("refresh artifacts", loadArtifacts));
+if (el("refreshWorkspaceBtn")) el("refreshWorkspaceBtn").addEventListener("click", safeRun("browse workspace", () => loadWorkspace("")));
+if (el("refreshMetricsBtn")) el("refreshMetricsBtn").addEventListener("click", safeRun("refresh metrics", loadMetricsAndLogs));
+if (el("refreshConfigBtn")) el("refreshConfigBtn").addEventListener("click", safeRun("load safe config", loadConfig));
+if (el("memorySearchBtn")) el("memorySearchBtn").addEventListener("click", safeRun("search memory", searchMemory));
+if (el("clearMemoryBtn")) {
+  el("clearMemoryBtn").addEventListener(
+    "click",
+    safeRun("clear memory", async () => {
+      await apiFetch("/memory", { method: "DELETE" });
+      state.activeSessionId = null;
+      el("messageFeed").innerHTML = '<div class="empty-state">Memory cleared.</div>';
+      await Promise.allSettled([loadSessions(), loadMemory()]);
+      showNotice("Owner memory cleared.", "info", { autoHideMs: 4000 });
+    })
+  );
+}
+if (el("chatForm")) el("chatForm").addEventListener("submit", sendPrompt);
+
+loadPublicReadiness();
 if (state.apiKey) {
   el("apiKeyInput").value = state.apiKey;
   connect();

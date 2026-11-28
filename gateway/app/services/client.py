@@ -174,15 +174,20 @@ class Client:
         system_prompt: str | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Direct safe conversational inference via local Ollama (no tool/agent execution)."""
-        url = f"{settings.ollama_base_url}/api/chat"
+        """Direct safe conversational inference via configured cloud OpenAI-compatible/Gemini API or local Ollama."""
+        use_cloud = bool(settings.llm_api_key)
+        url = (
+            f"{settings.llm_base_url.rstrip('/')}/chat/completions"
+            if use_cloud
+            else f"{settings.ollama_base_url}/api/chat"
+        )
         eff_timeout = timeout or settings.ollama_timeout
         messages: list[dict[str, str]] = [
             {
                 "role": "system",
                 "content": system_prompt
                 or (
-                    "You are AI-OS, a helpful local-first assistant. "
+                    "You are AI-OS, a helpful, reliable assistant. "
                     "Answer the user's question directly, concisely, and accurately. "
                     "You are in direct-conversation mode and cannot execute system tools."
                 ),
@@ -197,15 +202,29 @@ class Client:
             messages.append({"role": role, "content": text[:1500]})
         messages.append({"role": "user", "content": prompt[:4000]})
 
-        payload = {
-            "model": settings.raw_ollama_model,
-            "messages": messages,
-            "stream": False,
-            "options": {
-                "num_predict": settings.max_output_tokens,
+        if use_cloud:
+            payload: dict[str, Any] = {
+                "model": settings.llm_model,
+                "messages": messages,
+                "max_tokens": settings.max_output_tokens,
                 "temperature": 0.3,
-            },
-        }
+            }
+            req_headers = {
+                "Authorization": f"Bearer {settings.llm_api_key}",
+                "Content-Type": "application/json",
+            }
+        else:
+            payload = {
+                "model": settings.raw_ollama_model,
+                "messages": messages,
+                "stream": False,
+                "options": {
+                    "num_predict": settings.max_output_tokens,
+                    "temperature": 0.3,
+                },
+            }
+            req_headers = {"Content-Type": "application/json"}
+
         t0 = time.monotonic()
         # Share the single centralized ModelScheduler concurrency slot & telemetry
         acquired = await asyncio.to_thread(model_scheduler.acquire_slot, min(10.0, eff_timeout))
@@ -213,7 +232,7 @@ class Client:
             return {
                 "success": False,
                 "error": "scheduler_busy",
-                "message": "Local model scheduler is busy; retry shortly.",
+                "message": "Model scheduler is busy; retry shortly.",
                 "duration_ms": round((time.monotonic() - t0) * 1000.0, 2),
             }
         call_ok = False
@@ -221,20 +240,31 @@ class Client:
         prompt_tokens = 0
         completion_tokens = 0
         error_class: str | None = None
+        provider_label = "Cloud LLM" if use_cloud else "Local Ollama"
         try:
             http = self._get_client()
-            resp = await http.post(url, json=payload, timeout=eff_timeout)
+            resp = await http.post(url, json=payload, headers=req_headers, timeout=eff_timeout)
             duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
             if resp.status_code == 200:
                 body = resp.json()
-                text = (body.get("message") or {}).get("content", "").strip()
-                prompt_tokens = int(body.get("prompt_eval_count") or 0)
-                completion_tokens = int(body.get("eval_count") or 0)
+                if use_cloud:
+                    choices = body.get("choices") or []
+                    msg_obj = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+                    text = str(msg_obj.get("content") or "").strip()
+                    usage = body.get("usage") or {}
+                    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+                    completion_tokens = int(usage.get("completion_tokens") or 0)
+                    used_model = str(body.get("model") or settings.llm_model)
+                else:
+                    text = (body.get("message") or {}).get("content", "").strip()
+                    prompt_tokens = int(body.get("prompt_eval_count") or 0)
+                    completion_tokens = int(body.get("eval_count") or 0)
+                    used_model = settings.default_model
                 call_ok = True
                 return {
                     "success": True,
                     "response": text,
-                    "model": settings.default_model,
+                    "model": used_model,
                     "duration_ms": duration_ms,
                     "prompt_tokens": prompt_tokens,
                     "completion_tokens": completion_tokens,
@@ -242,8 +272,8 @@ class Client:
             error_class = "rate_limit" if resp.status_code == 429 else "http_error"
             return {
                 "success": False,
-                "error": f"ollama_http_{resp.status_code}",
-                "message": f"Local Ollama returned HTTP {resp.status_code}",
+                "error": f"{'cloud_llm' if use_cloud else 'ollama'}_http_{resp.status_code}",
+                "message": f"{provider_label} returned HTTP {resp.status_code}",
                 "duration_ms": duration_ms,
             }
         except httpx.TimeoutException:
@@ -252,7 +282,7 @@ class Client:
             return {
                 "success": False,
                 "error": "ollama_unavailable",
-                "message": "Local Ollama request timed out at " + settings.ollama_base_url,
+                "message": f"{provider_label} request timed out.",
                 "duration_ms": duration_ms,
             }
         except httpx.ConnectError:
@@ -261,7 +291,7 @@ class Client:
             return {
                 "success": False,
                 "error": "ollama_unavailable",
-                "message": "Local Ollama service is not reachable at " + settings.ollama_base_url,
+                "message": f"{provider_label} service is not reachable at {settings.llm_base_url if use_cloud else settings.ollama_base_url}",
                 "duration_ms": duration_ms,
             }
         except Exception as exc:
@@ -283,16 +313,23 @@ class Client:
             )
 
     async def check_ollama_health(self) -> dict[str, Any]:
+        if settings.llm_api_key:
+            return {
+                "connected": True,
+                "provider": "cloud_openai_compatible",
+                "model": settings.llm_model,
+                "url": settings.llm_base_url,
+            }
         url = f"{settings.ollama_base_url}/api/tags"
         try:
             http = self._get_client()
             resp = await http.get(url, timeout=2.0)
             if resp.status_code == 200:
                 models = [m.get("name") for m in resp.json().get("models", []) if isinstance(m, dict)]
-                return {"connected": True, "url": settings.ollama_base_url, "models": models}
-            return {"connected": False, "url": settings.ollama_base_url, "error": f"http_{resp.status_code}"}
+                return {"connected": True, "provider": "ollama", "url": settings.ollama_base_url, "models": models}
+            return {"connected": False, "provider": "ollama", "url": settings.ollama_base_url, "error": f"http_{resp.status_code}"}
         except Exception:
-            return {"connected": False, "url": settings.ollama_base_url, "error": "unreachable"}
+            return {"connected": False, "provider": "ollama", "url": settings.ollama_base_url, "error": "unreachable"}
 
 
 client = Client()

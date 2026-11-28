@@ -52,6 +52,20 @@ class GatewaySettings:
     def reload(self) -> None:
         self.ollama_base_url: str = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 
+        # Optional cloud OpenAI-compatible / Gemini LLM provider (enables live chat on Vercel/cloud without local Ollama)
+        explicit_key = (os.getenv("AI_OS_LLM_API_KEY") or "").strip()
+        openai_key = (os.getenv("OPENAI_API_KEY") or "").strip()
+        gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+        self.llm_api_key: str | None = explicit_key or gemini_key or openai_key or None
+        if (os.getenv("AI_OS_LLM_BASE_URL") or "").strip():
+            self.llm_base_url: str = os.getenv("AI_OS_LLM_BASE_URL", "").strip().rstrip("/")
+        elif gemini_key and not explicit_key and not openai_key:
+            self.llm_base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+        else:
+            self.llm_base_url = "https://api.openai.com/v1"
+        default_cloud_model = "gemini-2.5-flash" if "generativelanguage.googleapis.com" in self.llm_base_url else "gpt-4o-mini"
+        self.llm_model: str = (os.getenv("AI_OS_LLM_MODEL") or default_cloud_model).strip()
+
         base_model = os.getenv("OLLAMA_MODEL", os.getenv("DEFAULT_MODEL", "qwen3:8b")).strip()
         if not base_model.startswith("ollama/"):
             self.default_model: str = f"ollama/{base_model}"

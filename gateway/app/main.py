@@ -473,6 +473,8 @@ async def readiness():
     payload = {
         "ready": db_ok,
         "service": "gateway",
+        "deployment_mode": "vercel_serverless" if os.getenv("VERCEL") else "local",
+        "auth_configured": bool(settings.api_key or settings.api_keys_raw),
         "database": {"healthy": db_ok, "schema_version": schema_ver},
         "ollama": ollama_info,
         "jobs": j_stats,
