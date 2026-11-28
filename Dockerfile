@@ -1,4 +1,4 @@
-# AI-OS V2 — Production / Cloud Live Demo Container (Render, Railway, Hugging Face Spaces)
+# AI-OS V2 — Production / Cloud Container (Docker, Render, Railway)
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
