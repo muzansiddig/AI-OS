@@ -4,6 +4,10 @@ import os
 import sys
 from pathlib import Path
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 root_path = Path(__file__).resolve().parents[1]
 gateway_path = root_path / "gateway"
 sys.path.insert(0, str(gateway_path))
