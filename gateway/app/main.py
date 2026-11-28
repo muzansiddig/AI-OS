@@ -29,6 +29,16 @@ from fastapi.staticfiles import StaticFiles
 from app.agency.manager import agency_manager
 from app.artifacts.manager import artifacts
 from app.config import settings
+from app.desktop.backend import DesktopBackendUnavailableError, DesktopInputCancelledError
+from app.desktop.controller import (
+    DesktopActionRequest,
+    DesktopSessionApproveRequest,
+    DesktopSessionCreateRequest,
+    DesktopStopRequest,
+    SensitiveActionApprovalRequest,
+    SensitiveActionDecisionRequest,
+    desktop_controller,
+)
 from app.core.logger import logger, request_id_var
 from app.intelligence.capability_registry import capability_registry
 from app.memory.semantic_memory import semantic_memory
@@ -55,6 +65,7 @@ from app.schemas.response import ChatResponse
 from app.schemas.self_improvement import SelfImprovementReport, SelfImprovementRequest
 from app.security.auth import DEFAULT_SCOPES, Principal, auth_manager, require_principal
 from app.security.sandbox import detect_sandbox_status
+from app.security.url_validator import URLSecurityError
 from app.security.workspace_jail import WorkspaceJail, WorkspaceViolation, normalize_owner_id
 from app.services.client import client
 from app.services.dispatcher import dispatcher
@@ -1309,3 +1320,216 @@ async def self_improvement(
     if report.status == "rejected":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="; ".join(report.errors))
     return report
+
+
+# --- Owner-Delegated Desktop Visual Control & Fast-Path E-Stop ---
+
+
+@app.get("/desktop/capabilities")
+def get_desktop_capabilities(
+    _principal: Principal = Depends(require_principal("services")),
+):
+    return desktop_controller.capabilities()
+
+
+@app.get("/desktop/sessions")
+def list_desktop_sessions(
+    limit: int = 25,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    return {"sessions": desktop_controller.list_sessions(principal=principal, limit=limit)}
+
+
+@app.post("/desktop/sessions")
+def create_desktop_session(
+    request: DesktopSessionCreateRequest,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    _check_kill_switch()
+    try:
+        return desktop_controller.create_session(principal=principal, request=request)
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except (ValueError, URLSecurityError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@app.get("/desktop/sessions/{session_id}")
+def get_desktop_session(
+    session_id: str,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    try:
+        return desktop_controller.get_session(principal=principal, session_id=session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except OwnershipError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
+@app.post("/desktop/sessions/{session_id}/approve")
+def approve_desktop_session(
+    session_id: str,
+    request: DesktopSessionApproveRequest,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    try:
+        return desktop_controller.approve_session(principal=principal, session_id=session_id, request=request)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (OwnershipError, PermissionError) as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@app.post("/desktop/sessions/{session_id}/activate")
+def activate_desktop_session(
+    session_id: str,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    _check_kill_switch()
+    try:
+        return desktop_controller.activate_session(principal=principal, session_id=session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (OwnershipError, PermissionError) as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@app.post("/desktop/sessions/{session_id}/pause")
+def pause_desktop_session(
+    session_id: str,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    try:
+        return desktop_controller.pause_session(principal=principal, session_id=session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except OwnershipError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@app.post("/desktop/sessions/{session_id}/resume")
+def resume_desktop_session(
+    session_id: str,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    _check_kill_switch()
+    try:
+        return desktop_controller.resume_session(principal=principal, session_id=session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except OwnershipError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@app.post("/desktop/sessions/{session_id}/revoke")
+def revoke_desktop_session(
+    session_id: str,
+    request: DesktopStopRequest | None = None,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    try:
+        reason = request.reason if request else "approval_revoked_by_owner"
+        return desktop_controller.revoke_session(principal=principal, session_id=session_id, reason=reason)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (OwnershipError, PermissionError) as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
+@app.post("/desktop/sessions/{session_id}/stop")
+def emergency_stop_desktop_session(
+    session_id: str,
+    request: DesktopStopRequest | None = None,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    """Fastest-path E-Stop: NEVER waits on agents/workers or kill-switch; aborts pending inputs & CAS-locks STOPPED."""
+    try:
+        reason = request.reason if request else "emergency_stop_by_owner"
+        return desktop_controller.emergency_stop(principal=principal, session_id=session_id, reason=reason)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except OwnershipError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
+@app.post("/desktop/sessions/{session_id}/actions")
+def execute_desktop_action(
+    session_id: str,
+    request: DesktopActionRequest,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    _check_kill_switch()
+    try:
+        return desktop_controller.execute_action(principal=principal, session_id=session_id, request=request)
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (OwnershipError, PermissionError, URLSecurityError) as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except DesktopInputCancelledError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except DesktopBackendUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@app.post("/desktop/sessions/{session_id}/sensitive-approvals")
+def request_desktop_sensitive_approval(
+    session_id: str,
+    request: SensitiveActionApprovalRequest,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    try:
+        return desktop_controller.request_sensitive_action_approval(
+            principal=principal, session_id=session_id, request=request
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except OwnershipError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@app.post("/desktop/sessions/{session_id}/sensitive-approvals/{action_approval_id}/decide")
+def decide_desktop_sensitive_approval(
+    session_id: str,
+    action_approval_id: str,
+    request: SensitiveActionDecisionRequest,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    try:
+        return desktop_controller.decide_sensitive_action_approval(
+            principal=principal,
+            session_id=session_id,
+            action_approval_id=action_approval_id,
+            decision=request.decision,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (OwnershipError, PermissionError) as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@app.get("/desktop/sessions/{session_id}/events")
+def get_desktop_session_events(
+    session_id: str,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    try:
+        return {"events": desktop_controller.get_session_events(principal=principal, session_id=session_id)}
+    except KeyError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except OwnershipError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc

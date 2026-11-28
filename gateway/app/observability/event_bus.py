@@ -22,6 +22,21 @@ TERMINAL_EVENT_TYPES = frozenset(
         "job_failed",
         "job_dead_lettered",
         "job_cancelled",
+        "desktop_session_stopped",
+    }
+)
+
+DESKTOP_EVENT_TYPES = frozenset(
+    {
+        "desktop_session_started",
+        "desktop_window_matched",
+        "desktop_action_started",
+        "desktop_action_completed",
+        "desktop_action_failed",
+        "desktop_session_paused",
+        "desktop_session_stopped",
+        "desktop_permission_denied",
+        "desktop_window_changed",
     }
 )
 
@@ -95,10 +110,22 @@ class ExecutionEventBus:
         agent_id: str | None = None,
         payload: dict[str, Any] | None = None,
         stream_type: str = "run",
+        task_id: str | None = None,
+        trace_id: str | None = None,
+        span_id: str | None = None,
+        session_id: str | None = None,
     ) -> ExecutionEvent:
         ts = round(time.time(), 3)
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
         clean_payload = dict(payload or {})
+        if task_id is not None:
+            clean_payload.setdefault("task_id", task_id)
+        if trace_id is not None:
+            clean_payload.setdefault("trace_id", trace_id)
+        if span_id is not None:
+            clean_payload.setdefault("span_id", span_id)
+        if session_id is not None:
+            clean_payload.setdefault("session_id", session_id)
         seq: int | None = None
 
         if self._db is not None:

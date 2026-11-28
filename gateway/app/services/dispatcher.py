@@ -131,6 +131,29 @@ class Dispatcher:
             or str(payload.get("owner_id") or "").strip()
             or "system_internal"
         )
+        # Fast-fail guard: never dispatch when bound to a stopped/revoked/expired desktop session
+        desktop_sid = str(payload.get("desktop_session_id") or "").strip()
+        if desktop_sid:
+            try:
+                with self._db.connection() as conn:
+                    drow = conn.execute(
+                        "SELECT state FROM desktop_sessions WHERE session_id = ?",
+                        (desktop_sid,),
+                    ).fetchone()
+                if drow is None or str(drow["state"]) != "ACTIVE":
+                    return {
+                        "success": False,
+                        "status_code": 409,
+                        "error": "desktop_session_not_active",
+                        "message": f"Dispatch blocked: desktop session '{desktop_sid}' is not ACTIVE.",
+                    }
+            except Exception:
+                return {
+                    "success": False,
+                    "status_code": 409,
+                    "error": "desktop_session_not_active",
+                    "message": f"Dispatch blocked: unable to verify active desktop session '{desktop_sid}'.",
+                }
         selected, used_fallback = self.select_service_with_fallback(
             service_name, allow_fallback=allow_fallback
         )

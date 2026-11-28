@@ -13,7 +13,7 @@ from typing import Any, Iterator
 
 from app.config import settings
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _MIGRATION_V1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -322,6 +322,108 @@ CREATE TRIGGER IF NOT EXISTS trg_scoped_memory_au AFTER UPDATE ON scoped_memory 
 END;
 """
 
+_MIGRATION_V8 = """
+-- Visual Desktop Control: owner-delegated desktop sessions, independent scoped permissions, step audit trail, and separate sensitive action approvals
+CREATE TABLE IF NOT EXISTS desktop_sessions (
+    session_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    step_id TEXT,
+    owner_id TEXT NOT NULL,
+    allowed_apps_json TEXT NOT NULL DEFAULT '[]',
+    allowed_domains_json TEXT NOT NULL DEFAULT '[]',
+    allowed_actions_json TEXT NOT NULL DEFAULT '[]',
+    plan_json TEXT NOT NULL DEFAULT '[]',
+    plan_digest TEXT NOT NULL,
+    approval_id TEXT,
+    approval_status TEXT NOT NULL DEFAULT 'pending',
+    approved_by TEXT,
+    approved_at REAL,
+    approval_source TEXT,
+    approval_location TEXT,
+    allow_full_screenshot INTEGER NOT NULL DEFAULT 0,
+    max_actions INTEGER NOT NULL DEFAULT 50,
+    actions_executed INTEGER NOT NULL DEFAULT 0,
+    active_app TEXT,
+    active_window_id TEXT,
+    active_window_title TEXT,
+    state TEXT NOT NULL DEFAULT 'PENDING_APPROVAL',
+    expires_at REAL NOT NULL,
+    lease_version INTEGER NOT NULL DEFAULT 1,
+    started_at REAL,
+    stopped_at REAL,
+    stop_reason TEXT,
+    failure_reason TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_desktop_sessions_owner ON desktop_sessions(owner_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_desktop_sessions_state ON desktop_sessions(state, expires_at);
+
+CREATE TABLE IF NOT EXISTS desktop_permissions (
+    permission_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    scope_type TEXT NOT NULL,
+    scope_value TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    granted_by TEXT,
+    granted_at REAL,
+    expires_at REAL NOT NULL,
+    revoked_at REAL,
+    created_at REAL NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES desktop_sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_desktop_perms_session ON desktop_permissions(session_id, permission, status);
+CREATE INDEX IF NOT EXISTS idx_desktop_perms_owner ON desktop_permissions(owner_id, status, expires_at);
+
+CREATE TABLE IF NOT EXISTS desktop_action_steps (
+    step_record_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    span_id TEXT NOT NULL,
+    step_id TEXT,
+    owner_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    permission_used TEXT NOT NULL,
+    app_name TEXT,
+    window_id TEXT,
+    window_title TEXT,
+    target_identifier TEXT,
+    status TEXT NOT NULL,
+    before_artifact_id TEXT,
+    after_artifact_id TEXT,
+    duration_ms REAL,
+    failure_or_stop_reason TEXT,
+    created_at REAL NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES desktop_sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_desktop_steps_session ON desktop_action_steps(session_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_desktop_steps_owner ON desktop_action_steps(owner_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS desktop_action_approvals (
+    action_approval_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    action_kind TEXT NOT NULL,
+    target_resource TEXT NOT NULL,
+    content_digest TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    expires_at REAL NOT NULL,
+    decided_by TEXT,
+    decided_at REAL,
+    created_at REAL NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES desktop_sessions(session_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_desktop_act_approvals_session ON desktop_action_approvals(session_id, status);
+"""
+
 
 class Database:
     """Thread-safe SQLite database wrapper with WAL mode, bounded Queue pool, atomic BEGIN IMMEDIATE writes, SAVEPOINT nested transactions, and backup."""
@@ -500,6 +602,7 @@ class Database:
                 (5, _MIGRATION_V5),
                 (6, _MIGRATION_V6),
                 (7, _MIGRATION_V7),
+                (8, _MIGRATION_V8),
             ):
                 row = conn.execute(
                     "SELECT version FROM schema_migrations WHERE version = ?", (version,)

@@ -15,6 +15,7 @@ from fastapi import Depends, HTTPException, Request, status
 
 from app.config import settings
 
+# Desktop visual control permissions are strictly opt-in per approved session and NEVER in DEFAULT_SCOPES.
 DEFAULT_SCOPES = frozenset(
     {
         "chat",
