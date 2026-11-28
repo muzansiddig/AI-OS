@@ -65,7 +65,11 @@ from app.schemas.request import (
 from app.schemas.response import ChatResponse
 from app.schemas.self_improvement import SelfImprovementReport, SelfImprovementRequest
 from app.security.auth import DEFAULT_SCOPES, Principal, auth_manager, require_principal
-from app.security.sandbox import detect_sandbox_status
+from app.security.sandbox import (
+    detect_process_privilege_posture,
+    detect_sandbox_status,
+    process_tracker,
+)
 from app.security.workspace_jail import WorkspaceJail, WorkspaceViolation, normalize_owner_id
 from app.services.client import client
 from app.services.dispatcher import dispatcher
@@ -466,6 +470,8 @@ async def readiness():
             "os_sandbox_enforced": sandbox.os_sandbox_enforced,
             "unrestricted_execution_enabled": sandbox.unrestricted_execution_enabled,
             "backend": sandbox.backend,
+            "privilege_posture": detect_process_privilege_posture(),
+            "active_child_pids": process_tracker.active_pids(),
         },
     }
     return JSONResponse(status_code=200 if db_ok else 503, content=payload)

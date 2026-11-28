@@ -719,3 +719,222 @@ def test_approvals_expire_invalidate_on_mutation_block_self_approval_and_separat
             now=t0 + 61.0,
         )
     assert len(email_conn.sent) == 0
+
+
+# ---------------------------------------------------------------------------
+# 10. Independent Granular Permissions in LocalToolExecutor (Read vs Write vs Test vs Network)
+# ---------------------------------------------------------------------------
+
+
+def test_local_tool_executor_enforces_independent_granular_scopes(tmp_path: Path):
+    ws = tmp_path / "ws_granular"
+    ws.mkdir(parents=True, exist_ok=True)
+    db = Database(tmp_path / "granular.db")
+    arts = ArtifactManager(database=db)
+    bus = ExecutionEventBus(database=db)
+    executor = LocalToolExecutor(workspace_root=ws, database=db, artifact_mgr=arts, event_bus=bus)
+
+    # Seed a readable file inside alice's workspace using a writer principal
+    writer = _principal("alice", custom_scopes={"filesystem.workspace.write"})
+    w_res = executor.execute(
+        tool_name="workspace_write_file",
+        arguments={"path": "notes.txt", "content": "hello"},
+        principal=writer,
+    )
+    assert w_res.success is True
+
+    # Writer WITHOUT read scope CANNOT read files, and WITHOUT process.allowlisted.test CANNOT run tests
+    assert executor.execute(
+        tool_name="workspace_read_file",
+        arguments={"path": "notes.txt"},
+        principal=writer,
+    ).success is False
+    assert executor.execute(
+        tool_name="sandbox_run_tests",
+        arguments={"cwd": ".", "command": ["python", "-m", "compileall", "-q", "."]},
+        principal=writer,
+    ).success is False
+    assert executor.execute(
+        tool_name="workspace_stage_and_test",
+        arguments={
+            "target_dir": "proj",
+            "changes": {"a.py": "x = 1\n"},
+            "test_command": ["python", "-m", "compileall", "-q", "."],
+        },
+        principal=writer,
+    ).success is False
+
+    # Reader ONLY can read files, CANNOT write files, run tests, or call web_fetch_safe
+    reader = _principal("alice", custom_scopes={"filesystem.workspace.read"})
+    assert executor.execute(
+        tool_name="workspace_read_file",
+        arguments={"path": "notes.txt"},
+        principal=reader,
+    ).success is True
+    assert executor.execute(
+        tool_name="workspace_write_file",
+        arguments={"path": "blocked.txt", "content": "no"},
+        principal=reader,
+    ).success is False
+    assert executor.execute(
+        tool_name="web_fetch_safe",
+        arguments={"url": "https://docs.trusted.example/page"},
+        principal=reader,
+    ).success is False
+
+    # Network-only principal CANNOT read or write workspace files
+    net_only = _principal("alice", custom_scopes={"network.search.read"})
+    assert executor.execute(
+        tool_name="workspace_read_file",
+        arguments={"path": "notes.txt"},
+        principal=net_only,
+    ).success is False
+    assert executor.execute(
+        tool_name="workspace_write_file",
+        arguments={"path": "blocked2.txt", "content": "no"},
+        principal=net_only,
+    ).success is False
+
+
+# ---------------------------------------------------------------------------
+# 11. LocalToolExecutor web_fetch_safe Enforces NetworkAccessPolicy & Redirect Blocking
+# ---------------------------------------------------------------------------
+
+
+def test_local_tool_web_fetch_enforces_domain_allowlist_and_blocks_disallowed_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import app.orchestration.tool_executor as te_mod
+
+    ws = tmp_path / "ws_fetch"
+    ws.mkdir(parents=True, exist_ok=True)
+    db = Database(tmp_path / "fetch.db")
+    arts = ArtifactManager(database=db)
+    bus = ExecutionEventBus(database=db)
+    policy = NetworkAccessPolicy(
+        allowed_domains=frozenset({"docs.trusted.example"}),
+        max_redirects=2,
+        max_response_bytes=4096,
+    )
+    executor = LocalToolExecutor(
+        workspace_root=ws,
+        database=db,
+        artifact_mgr=arts,
+        event_bus=bus,
+        network_policy=policy,
+    )
+    net_user = _principal("alice", custom_scopes={"network.search.read"})
+
+    # Stub DNS resolver so no real DNS lookup occurs
+    monkeypatch.setattr(
+        "app.security.url_validator._default_resolver",
+        lambda host: ["93.184.216.34"],
+    )
+
+    # Disallowed domain blocked before any HTTP call
+    bad_domain = executor.execute(
+        tool_name="web_fetch_safe",
+        arguments={"url": "https://evil.unlisted.example/secret"},
+        principal=net_user,
+    )
+    assert bad_domain.success is False
+    assert "allowlist" in (bad_domain.error or "")
+
+    # Mock httpx.get to return a 302 redirect from allowed domain -> disallowed external domain
+    class _FakeResp:
+        def __init__(self, status_code: int, headers: dict[str, str] | None = None, content: bytes = b""):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self.content = content
+
+    monkeypatch.setattr(
+        te_mod.httpx,
+        "get",
+        lambda url, **kwargs: _FakeResp(302, {"location": "https://attacker.evil.org/steal"}),
+    )
+    redir_res = executor.execute(
+        tool_name="web_fetch_safe",
+        arguments={"url": "https://docs.trusted.example/start"},
+        principal=net_user,
+    )
+    assert redir_res.success is False
+    assert "allowlist" in (redir_res.error or "")
+
+
+# ---------------------------------------------------------------------------
+# 12. Phase 3 Staging Promotion Blocks Agent Self-Approval, run_id Mismatch, and Expiry
+# ---------------------------------------------------------------------------
+
+
+def test_phase3_staging_promotion_blocks_self_approval_run_mismatch_and_expiry(tmp_path: Path):
+    import json as _json
+
+    ws = tmp_path / "ws_stage_sec"
+    ws.mkdir(parents=True, exist_ok=True)
+    db = Database(tmp_path / "stage_sec.db")
+    arts = ArtifactManager(database=db)
+    bus = ExecutionEventBus(database=db)
+    executor = LocalToolExecutor(
+        workspace_root=ws,
+        database=db,
+        artifact_mgr=arts,
+        event_bus=bus,
+        approval_ttl_seconds=120.0,
+    )
+
+    user = _principal("alice")
+    stage_res = executor.execute(
+        tool_name="workspace_stage_and_test",
+        arguments={
+            "target_dir": "demo_pkg",
+            "changes": {"hello.py": "def greet():\n    return 'ok'\n"},
+            "test_command": ["python", "-m", "compileall", "-q", "."],
+        },
+        principal=user,
+        task_id="task_stage_1",
+        run_id="run_stage_1",
+        trace_id="tr_stage_1",
+    )
+    assert stage_res.success is True
+    stage_id = stage_res.output["stage_id"]
+    diff_hash = stage_res.output["diff_hash"]
+
+    # 12a. Agent self-approval MUST be blocked
+    agent = _principal("alice", fingerprint="agent_coder_99")
+    self_res = executor.execute(
+        tool_name="workspace_promote_staged",
+        arguments={"stage_id": stage_id, "approved": True, "expected_diff_hash": diff_hash},
+        principal=agent,
+        task_id="task_stage_1",
+        run_id="run_stage_1",
+    )
+    assert self_res.success is False
+    assert "cannot approve their own" in (self_res.error or "")
+
+    # 12b. Mismatched run_id MUST be rejected
+    wrong_run = executor.execute(
+        tool_name="workspace_promote_staged",
+        arguments={"stage_id": stage_id, "approved": True, "expected_diff_hash": diff_hash},
+        principal=user,
+        task_id="task_stage_1",
+        run_id="run_other_attempt",
+    )
+    assert wrong_run.success is False
+    assert "run_id mismatch" in (wrong_run.error or "")
+
+    # 12c. Expired staging approval MUST be rejected and NOT modify target_dir
+    manifest_path = ws / "owners" / "alice" / "staging" / stage_id / ".stage_manifest.json"
+    mdata = _json.loads(manifest_path.read_text(encoding="utf-8"))
+    mdata["expires_at"] = time.time() - 5.0
+    manifest_path.write_text(_json.dumps(mdata), encoding="utf-8")
+
+    expired_res = executor.execute(
+        tool_name="workspace_promote_staged",
+        arguments={"stage_id": stage_id, "approved": True, "expected_diff_hash": diff_hash},
+        principal=user,
+        task_id="task_stage_1",
+        run_id="run_stage_1",
+    )
+    assert expired_res.success is False
+    assert "expired" in (expired_res.error or "")
+    assert not (ws / "owners" / "alice" / "demo_pkg" / "hello.py").exists()

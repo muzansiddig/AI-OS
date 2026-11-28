@@ -46,7 +46,13 @@ from app.security.sandbox import (
     run_allowlisted_subprocess,
     validate_allowlisted_test_command,
 )
-from app.security.url_validator import URLSecurityError, validate_url
+from app.config import settings
+from app.security.url_validator import (
+    NetworkAccessPolicy,
+    URLSecurityError,
+    validate_redirect,
+    validate_url,
+)
 from app.security.workspace_jail import (
     WorkspaceJail,
     WorkspaceViolation,
@@ -180,6 +186,28 @@ TOOL_SCHEMAS: dict[str, tuple[type[BaseModel], RiskLevel, str]] = {
     "api_contract_verify": (ApiContractVerifyArgs, RiskLevel.LOW, "Cross-check backend FastAPI routes against frontend fetch() API calls."),
 }
 
+# Granular per-tool permission contracts (any scope in the tuple satisfies the requirement;
+# read, write, allowlisted test execution, network, and memory are strictly independent scopes).
+TOOL_REQUIRED_SCOPES: dict[str, tuple[str, ...]] = {
+    "workspace_list_dir": ("filesystem.workspace.read",),
+    "workspace_read_file": ("filesystem.workspace.read",),
+    "workspace_write_file": ("filesystem.workspace.write", "files.create"),
+    "workspace_stage_and_test": ("filesystem.workspace.write", "files.create"),
+    "workspace_promote_staged": ("filesystem.workspace.write",),
+    "data_analyze_csv": ("filesystem.workspace.read",),
+    "chart_generate_svg": ("filesystem.workspace.write", "files.create"),
+    "sandbox_run_tests": ("process.allowlisted.test", "code.run_allowlisted_tests"),
+    "security_static_scan": ("filesystem.workspace.read",),
+    "sqlite_workspace_query": ("filesystem.workspace.read",),
+    "memory_store": ("memory",),
+    "memory_retrieve": ("memory",),
+    "web_fetch_safe": ("network.search.read", "browser.read"),
+    "project_structure_inspect": ("filesystem.workspace.read",),
+    "js_syntax_validate": ("filesystem.workspace.read",),
+    "dependency_inspect": ("filesystem.workspace.read",),
+    "api_contract_verify": ("filesystem.workspace.read",),
+}
+
 
 @dataclass
 class ToolCallOutcome:
@@ -218,18 +246,36 @@ class LocalToolExecutor:
         artifact_mgr: ArtifactManager | None = None,
         memory_store: SemanticMemoryStore | None = None,
         event_bus: ExecutionEventBus | None = None,
+        network_policy: NetworkAccessPolicy | None = None,
+        approval_ttl_seconds: float = 600.0,
     ) -> None:
         self.workspace_root = Path(workspace_root or WORKSPACE).resolve()
         self.jail = WorkspaceJail(self.workspace_root)
         self._db = database or default_db
         self._artifacts = artifact_mgr or default_artifacts
         self._memory = memory_store or default_lex_memory
+        self._network_policy = network_policy
+        self._approval_ttl_seconds = max(1.0, float(approval_ttl_seconds))
         if event_bus is not None:
             self._event_bus = event_bus
         elif database is None or database is default_db:
             self._event_bus = default_event_bus
         else:
             self._event_bus = ExecutionEventBus(database=self._db)
+
+    def _active_network_policy(self) -> NetworkAccessPolicy:
+        if self._network_policy is not None:
+            return self._network_policy
+        return NetworkAccessPolicy(
+            allowed_domains=settings.allowed_network_domains,
+            allowed_endpoints=settings.allowed_network_endpoints,
+            allow_internal_hosts=settings.allow_internal_hosts,
+            max_requests=settings.network_max_requests,
+            max_redirects=settings.network_max_redirects,
+            max_response_bytes=settings.network_max_response_bytes,
+            request_timeout_seconds=settings.network_timeout_seconds,
+            max_retries=settings.network_max_retries,
+        )
 
     def _emit_event(
         self,
@@ -332,10 +378,19 @@ class LocalToolExecutor:
                 task_id=task_id, run_id=run_id, trace_id=trace_id, step_id=step_id,
             )
 
-        if not principal.has_scope("chat"):
+        required_any = TOOL_REQUIRED_SCOPES.get(tool_name, ("chat",))
+        if not any(principal.has_scope(s) for s in required_any):
             return self._fail(
-                tool_name, "Principal lacks required execution scope.", principal, request_id, agent_id, t0,
-                task_id=task_id, run_id=run_id, trace_id=trace_id, step_id=step_id,
+                tool_name,
+                f"Principal lacks required independent scope ({' or '.join(required_any)}) for tool '{tool_name}'.",
+                principal,
+                request_id,
+                agent_id,
+                t0,
+                task_id=task_id,
+                run_id=run_id,
+                trace_id=trace_id,
+                step_id=step_id,
             )
 
         schema_cls, _risk, _desc = TOOL_SCHEMAS[tool_name]
@@ -351,6 +406,30 @@ class LocalToolExecutor:
                 t0,
                 task_id=task_id, run_id=run_id, trace_id=trace_id, step_id=step_id,
             )
+
+        # Additional contextual scope checks for compound tools
+        if tool_name == "sqlite_workspace_query" and not getattr(validated, "read_only", True):
+            if not principal.has_scope("filesystem.workspace.write"):
+                return self._fail(
+                    tool_name,
+                    "Principal lacks 'filesystem.workspace.write' scope required for mutating SQLite queries.",
+                    principal,
+                    request_id,
+                    agent_id,
+                    t0,
+                    task_id=task_id, run_id=run_id, trace_id=trace_id, step_id=step_id,
+                )
+        if tool_name == "workspace_stage_and_test" and getattr(validated, "test_command", None):
+            if not (principal.has_scope("process.allowlisted.test") or principal.has_scope("code.run_allowlisted_tests")):
+                return self._fail(
+                    tool_name,
+                    "Principal lacks 'process.allowlisted.test' scope required to run staged tests.",
+                    principal,
+                    request_id,
+                    agent_id,
+                    t0,
+                    task_id=task_id, run_id=run_id, trace_id=trace_id, step_id=step_id,
+                )
 
         self._emit_event(
             owner_id=principal.owner_id,
@@ -1021,6 +1100,7 @@ class LocalToolExecutor:
             stage_status = "awaiting_approval"
             ready_for_promotion = True
 
+        created_ts = time.time()
         manifest = {
             "stage_id": stage_id,
             "owner_id": principal.owner_id,
@@ -1036,7 +1116,8 @@ class LocalToolExecutor:
             "ready_for_promotion": ready_for_promotion,
             "promoted": False,
             "test_report": test_report,
-            "created_at": time.time(),
+            "created_at": created_ts,
+            "expires_at": created_ts + self._approval_ttl_seconds,
         }
         manifest_path = stage_root / ".stage_manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1118,6 +1199,9 @@ class LocalToolExecutor:
             raise PermissionError(
                 "Explicit user approval (approved=True) with reviewed diff_hash is required before promoting staged changes."
             )
+        fp_low = (principal.token_fingerprint or "").strip().lower()
+        if fp_low.startswith(("agent", "self_approval", "job_worker", "system_internal")):
+            raise PermissionError("Agents and background workers cannot approve their own staged promotions.")
         owner_slug = normalize_owner_id(principal.owner_id)
         stage_root = self.jail.resolve_owner_path(
             principal.owner_id, f"owners/{owner_slug}/staging/{args.stage_id}"
@@ -1134,6 +1218,20 @@ class LocalToolExecutor:
         if manifest.get("status") != "awaiting_approval" or not manifest.get("ready_for_promotion"):
             raise PermissionError(
                 f"Cannot promote stage '{args.stage_id}': status is '{manifest.get('status')}' (tests must pass and stage must not be cancelled)."
+            )
+        expires_at = manifest.get("expires_at")
+        if expires_at is not None and float(expires_at) <= time.time():
+            manifest["status"] = "expired"
+            manifest["ready_for_promotion"] = False
+            manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+            raise PermissionError(f"Cannot promote stage '{args.stage_id}': staging approval window has expired.")
+        if run_id and manifest.get("run_id") and str(manifest["run_id"]) != str(run_id):
+            raise PermissionError(
+                f"Cannot promote stage '{args.stage_id}': run_id mismatch (expected '{manifest['run_id']}')."
+            )
+        if task_id and manifest.get("task_id") and str(manifest["task_id"]) != str(task_id):
+            raise PermissionError(
+                f"Cannot promote stage '{args.stage_id}': task_id mismatch (expected '{manifest['task_id']}')."
             )
 
         eff_task_id = task_id or manifest.get("task_id")
@@ -1347,14 +1445,48 @@ class LocalToolExecutor:
         )
         return {"retrieval_method": "lexical_bm25_char_ngram", "results": hits}, None
 
-    def _tool_web_fetch_safe(self, args: WebFetchArgs, **_: Any) -> tuple[dict[str, Any], dict | None]:
-        safe_url = validate_url(args.url)
-        resp = httpx.get(safe_url, timeout=args.timeout_seconds, follow_redirects=False)
+    def _tool_web_fetch_safe(
+        self,
+        args: WebFetchArgs,
+        *,
+        principal: Principal,
+        **_: Any,
+    ) -> tuple[dict[str, Any], dict | None]:
+        policy = self._active_network_policy()
+        has_internal = principal.has_scope("network.internal")
+        current_url = validate_url(args.url, policy=policy, has_internal_scope=has_internal)
+        timeout_s = min(float(args.timeout_seconds), float(policy.request_timeout_seconds))
+        redirects: list[str] = []
+        resp = None
+        for hop in range(policy.max_redirects + 1):
+            resp = httpx.get(current_url, timeout=timeout_s, follow_redirects=False)
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                loc = (resp.headers.get("location") or "").strip()
+                if not loc:
+                    raise URLSecurityError("HTTP redirect response missing Location header.")
+                if hop >= policy.max_redirects:
+                    raise URLSecurityError(f"Exceeded maximum allowed redirects ({policy.max_redirects}).")
+                next_url = validate_redirect(
+                    current_url,
+                    loc,
+                    policy=policy,
+                    has_internal_scope=has_internal,
+                )
+                redirects.append(next_url)
+                current_url = next_url
+                continue
+            break
+
+        assert resp is not None
+        raw_bytes = resp.content[: policy.max_response_bytes]
+        preview_clean, _ = sanitize_memory_text(raw_bytes.decode("utf-8", errors="replace")[:4000])
         return {
-            "url": safe_url,
+            "url": current_url,
             "status_code": resp.status_code,
             "trusted": False,
-            "content_preview": resp.text[:4000],
+            "redirects": redirects,
+            "bytes_read": len(raw_bytes),
+            "content_preview": preview_clean,
         }, None
 
     def _tool_project_structure_inspect(
