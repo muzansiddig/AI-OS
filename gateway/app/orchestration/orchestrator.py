@@ -1544,6 +1544,19 @@ class Orchestrator:
                                 agent_id=step.assigned_agent_or_tool,
                                 payload={"service": step.assigned_agent_or_tool},
                             )
+                            if step.assigned_agent_or_tool == "browser_use":
+                                self._safe_emit_event(
+                                    run_id=run_id,
+                                    owner_id=principal.owner_id,
+                                    stage="execution",
+                                    event_type="web_search_started",
+                                    status="running",
+                                    task_id=eff_task_id,
+                                    trace_id=eff_trace_id,
+                                    step_id=step.step_id,
+                                    agent_id="browser_use",
+                                    payload={"service": "browser_use"},
+                                )
                             attempts = 1 + (step.max_retries if step.idempotent else 0)
                             attempts_used = 0
                             last_res: dict[str, Any] = {"success": False, "error": "no_runner", "message": "No step runner configured."}
@@ -1633,6 +1646,48 @@ class Orchestrator:
                                     "error": None if step_ok else str(last_res.get("error") or "failed"),
                                 },
                             )
+                            if step.assigned_agent_or_tool == "browser_use":
+                                web_sources = self._extract_web_sources({"browser_use": last_res})
+                                if step_ok:
+                                    self._safe_emit_event(
+                                        run_id=run_id,
+                                        owner_id=principal.owner_id,
+                                        stage="execution",
+                                        event_type="web_search_completed",
+                                        status="completed",
+                                        task_id=eff_task_id,
+                                        trace_id=eff_trace_id,
+                                        step_id=step.step_id,
+                                        agent_id="browser_use",
+                                        payload={
+                                            "service": "browser_use",
+                                            "source_count": len(web_sources),
+                                            "urls": [s["url"] for s in web_sources],
+                                            "injection_warnings_count": sum(
+                                                1 for s in web_sources if s.get("injection_detected")
+                                            ),
+                                            "duration_ms": dur_ms,
+                                        },
+                                    )
+                                else:
+                                    self._safe_emit_event(
+                                        run_id=run_id,
+                                        owner_id=principal.owner_id,
+                                        stage="execution",
+                                        event_type="web_search_failed",
+                                        status="failed",
+                                        task_id=eff_task_id,
+                                        trace_id=eff_trace_id,
+                                        step_id=step.step_id,
+                                        agent_id="browser_use",
+                                        payload={
+                                            "service": "browser_use",
+                                            "status_code": last_res.get("status_code"),
+                                            "error": str(last_res.get("error") or "web_search_failed"),
+                                            "message": str(last_res.get("message") or "")[:300],
+                                            "duration_ms": dur_ms,
+                                        },
+                                    )
                             return step, last_res, dur_ms, max(1, attempts_used)
 
                     if len(ready_batch) > 1 and max_workers > 1:
@@ -1885,6 +1940,19 @@ class Orchestrator:
                                 agent_id=step.assigned_agent_or_tool,
                                 payload={"service": step.assigned_agent_or_tool},
                             )
+                            if step.assigned_agent_or_tool == "browser_use":
+                                self._safe_emit_event(
+                                    run_id=run_id,
+                                    owner_id=principal.owner_id,
+                                    stage="execution",
+                                    event_type="web_search_started",
+                                    status="running",
+                                    task_id=eff_task_id,
+                                    trace_id=eff_trace_id,
+                                    step_id=step.step_id,
+                                    agent_id="browser_use",
+                                    payload={"service": "browser_use"},
+                                )
                             attempts = 1 + (step.max_retries if step.idempotent else 0)
                             attempts_used = 0
                             last_res: dict[str, Any] = {"success": False, "error": "dispatch_failed"}
@@ -1965,6 +2033,48 @@ class Orchestrator:
                                     "error": None if step_ok else str(last_res.get("error") or "failed"),
                                 },
                             )
+                            if step.assigned_agent_or_tool == "browser_use":
+                                web_sources = self._extract_web_sources({"browser_use": last_res})
+                                if step_ok:
+                                    self._safe_emit_event(
+                                        run_id=run_id,
+                                        owner_id=principal.owner_id,
+                                        stage="execution",
+                                        event_type="web_search_completed",
+                                        status="completed",
+                                        task_id=eff_task_id,
+                                        trace_id=eff_trace_id,
+                                        step_id=step.step_id,
+                                        agent_id="browser_use",
+                                        payload={
+                                            "service": "browser_use",
+                                            "source_count": len(web_sources),
+                                            "urls": [s["url"] for s in web_sources],
+                                            "injection_warnings_count": sum(
+                                                1 for s in web_sources if s.get("injection_detected")
+                                            ),
+                                            "duration_ms": dur_ms,
+                                        },
+                                    )
+                                else:
+                                    self._safe_emit_event(
+                                        run_id=run_id,
+                                        owner_id=principal.owner_id,
+                                        stage="execution",
+                                        event_type="web_search_failed",
+                                        status="failed",
+                                        task_id=eff_task_id,
+                                        trace_id=eff_trace_id,
+                                        step_id=step.step_id,
+                                        agent_id="browser_use",
+                                        payload={
+                                            "service": "browser_use",
+                                            "status_code": last_res.get("status_code"),
+                                            "error": str(last_res.get("error") or "web_search_failed"),
+                                            "message": str(last_res.get("message") or "")[:300],
+                                            "duration_ms": dur_ms,
+                                        },
+                                    )
                             return step, last_res, dur_ms, max(1, attempts_used)
 
                     batch_out = await asyncio.gather(*[_dispatch_step(s) for s in ready_batch])
@@ -2180,11 +2290,53 @@ class Orchestrator:
         }
 
     @staticmethod
+    def _extract_web_sources(results: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        """Collect bounded untrusted source provenance records from web-research step outputs."""
+        collected: list[dict[str, Any]] = []
+        seen_urls: set[str] = set()
+        for res in results.values():
+            if not isinstance(res, dict):
+                continue
+            data = res.get("data")
+            if not isinstance(data, dict):
+                continue
+            inner = data.get("result")
+            if not isinstance(inner, dict):
+                continue
+            raw_sources = inner.get("sources")
+            if not isinstance(raw_sources, list):
+                continue
+            for item in raw_sources:
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("url") or "").strip()
+                if not (url.startswith("http://") or url.startswith("https://")) or url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                collected.append(
+                    {
+                        "title": str(item.get("title") or url)[:200],
+                        "url": url,
+                        "collected_at": item.get("collected_at"),
+                        "collected_at_iso": item.get("collected_at_iso"),
+                        "snippet": str(item.get("snippet") or "")[:1200],
+                        "source_tool": str(item.get("source_tool") or "browser_use.web_research"),
+                        "service": str(item.get("service") or "browser_use"),
+                        "trusted": False,
+                        "injection_detected": bool(item.get("injection_detected")),
+                        "injection_signals": list(item.get("injection_signals") or []),
+                    }
+                )
+        return collected
+
+    @staticmethod
     def _extract_summary(res: dict[str, Any]) -> str:
         data = res.get("data")
         if isinstance(data, dict):
             inner = data.get("result", data)
             if isinstance(inner, dict):
+                if inner.get("mode") == "web_research" and inner.get("summary"):
+                    return str(inner["summary"])[:4000]
                 for key in ("final_output", "final_report", "summary", "content"):
                     if key in inner and inner[key]:
                         return str(inner[key])[:400]
@@ -2193,6 +2345,13 @@ class Orchestrator:
 
     @classmethod
     def _synthesize_success_text(cls, plan: ExecutionPlan, results: dict[str, dict[str, Any]]) -> str:
+        # Preserve full grounded web-research summary & exact cited URLs without truncation/fabrication
+        if len(plan.steps) == 1 and plan.steps[0].assigned_agent_or_tool == "browser_use":
+            res = results.get("browser_use", {})
+            data = res.get("data") if isinstance(res, dict) else None
+            inner = data.get("result") if isinstance(data, dict) else None
+            if isinstance(inner, dict) and inner.get("mode") == "web_research" and inner.get("summary"):
+                return str(inner["summary"])
         lines = [f"Completed {plan.intent.value} ({len(plan.steps)} verified step(s))."]
         for step in plan.steps:
             res = results.get(step.assigned_agent_or_tool, {})
@@ -2233,6 +2392,10 @@ class Orchestrator:
         approval_id: str | None = None,
         approval_expires_at: float | None = None,
     ) -> dict[str, Any]:
+        sources = Orchestrator._extract_web_sources(results)
+        flags = list(plan.security_flags)
+        if any(s.get("injection_detected") for s in sources) and "untrusted_web_injection_detected" not in flags:
+            flags.append("untrusted_web_injection_detected")
         return {
             "request_id": request_id,
             "task_id": task_id,
@@ -2253,7 +2416,8 @@ class Orchestrator:
             "results": results,
             "response": response_text,
             "clarification_question": plan.clarification_question,
-            "security_flags": list(plan.security_flags),
+            "security_flags": flags,
+            "sources": sources,
             "context": ctx.export_summary(),
             "artifacts": ctx.artifacts,
         }

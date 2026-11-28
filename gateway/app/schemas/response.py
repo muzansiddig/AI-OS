@@ -52,5 +52,6 @@ class ChatResponse(BaseModel):
     response: str = ""
     clarification_question: str | None = None
     security_flags: list[str] = Field(default_factory=list)
+    sources: list[dict[str, Any]] = Field(default_factory=list)
     context: dict[str, Any] = Field(default_factory=dict)
     artifacts: list[dict[str, Any]] = Field(default_factory=list)

@@ -145,10 +145,11 @@ class ServiceRegistry:
                 name="browser_use",
                 port=settings.browser_use_port,
                 workspace=str(DOWNLOADS),
-                capabilities=["web_browsing", "url_extraction"],
+                capabilities=["web_search", "safe_web_reading", "web_browsing", "url_extraction"],
                 description=(
-                    "SSRF-Hardened Web Browser Automation Engine "
-                    "(blocks localhost, private IPs, cloud metadata, and non-HTTP schemes)"
+                    "SSRF-Hardened Safe Web Research & Browser Engine "
+                    "(read-only bounded search/fetch, robots.txt & rate-limit aware, blocks localhost/private IPs/metadata, "
+                    "no CAPTCHA/paywall bypass, strict untrusted-content isolation)"
                 ),
                 risk_level="medium",
                 requires_approval_for_write=False,
