@@ -1,4 +1,4 @@
-"""Lightweight local-first SQLite storage with WAL mode, versioned migrations (v1-v8), FTS5 indexing, bounded pooling, atomic BEGIN IMMEDIATE writes, SAVEPOINT nesting, and backup support."""
+"""Lightweight local-first SQLite storage with WAL mode, versioned migrations (v1-v9), FTS5 indexing, bounded pooling, atomic BEGIN IMMEDIATE writes, SAVEPOINT nesting, and backup support."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any, Iterator
 
 from app.config import settings
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 _MIGRATION_V1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -375,6 +375,31 @@ ALTER TABLE execution_events ADD COLUMN step_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_exec_events_trace ON execution_events(trace_id, seq ASC);
 """
 
+_MIGRATION_V9 = """
+-- Cross-cutting AI & Agent Quality Evaluation Records (linked to task_id, run_id, trace_id; zero secrets)
+CREATE TABLE IF NOT EXISTS evaluation_records (
+    eval_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    task_id TEXT,
+    run_id TEXT,
+    trace_id TEXT,
+    evaluator_name TEXT NOT NULL,
+    evaluator_kind TEXT NOT NULL DEFAULT 'deterministic',
+    execution_status TEXT NOT NULL,
+    quality_verdict TEXT NOT NULL,
+    critical_failures_json TEXT NOT NULL DEFAULT '[]',
+    ai_quality_json TEXT NOT NULL DEFAULT '{}',
+    agent_quality_json TEXT NOT NULL DEFAULT '{}',
+    advisory_json TEXT NOT NULL DEFAULT '[]',
+    versions_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evals_owner ON evaluation_records(owner_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_evals_task ON evaluation_records(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_evals_run ON evaluation_records(run_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_evals_trace ON evaluation_records(trace_id, created_at DESC);
+"""
+
 
 class Database:
     """Thread-safe SQLite database wrapper with WAL mode, bounded Queue pool, atomic BEGIN IMMEDIATE writes, SAVEPOINT nested transactions, and backup."""
@@ -554,6 +579,7 @@ class Database:
                 (6, _MIGRATION_V6),
                 (7, _MIGRATION_V7),
                 (8, _MIGRATION_V8),
+                (9, _MIGRATION_V9),
             ):
                 row = conn.execute(
                     "SELECT version FROM schema_migrations WHERE version = ?", (version,)
@@ -1138,6 +1164,121 @@ class Database:
                 """,
                 (key, json.dumps(value, ensure_ascii=False, default=str), time.time()),
             )
+
+    def record_evaluation(
+        self,
+        *,
+        eval_id: str,
+        owner_id: str,
+        evaluator_name: str,
+        evaluator_kind: str,
+        execution_status: str,
+        quality_verdict: str,
+        critical_failures: list[str],
+        ai_quality: dict[str, Any],
+        agent_quality: dict[str, Any],
+        advisory: list[dict[str, Any]] | None = None,
+        versions: dict[str, Any] | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        trace_id: str | None = None,
+        created_at: float | None = None,
+    ) -> dict[str, Any]:
+        ts = created_at if created_at is not None else time.time()
+        with self.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO evaluation_records (
+                    eval_id, owner_id, task_id, run_id, trace_id,
+                    evaluator_name, evaluator_kind, execution_status, quality_verdict,
+                    critical_failures_json, ai_quality_json, agent_quality_json,
+                    advisory_json, versions_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eval_id,
+                    owner_id,
+                    task_id,
+                    run_id,
+                    trace_id,
+                    evaluator_name,
+                    evaluator_kind,
+                    execution_status,
+                    quality_verdict,
+                    json.dumps(critical_failures, ensure_ascii=False, default=str),
+                    json.dumps(ai_quality, ensure_ascii=False, default=str),
+                    json.dumps(agent_quality, ensure_ascii=False, default=str),
+                    json.dumps(advisory or [], ensure_ascii=False, default=str),
+                    json.dumps(versions or {}, ensure_ascii=False, default=str),
+                    ts,
+                ),
+            )
+        return {
+            "eval_id": eval_id,
+            "owner_id": owner_id,
+            "task_id": task_id,
+            "run_id": run_id,
+            "trace_id": trace_id,
+            "evaluator_name": evaluator_name,
+            "evaluator_kind": evaluator_kind,
+            "execution_status": execution_status,
+            "quality_verdict": quality_verdict,
+            "critical_failures": list(critical_failures),
+            "ai_quality": dict(ai_quality),
+            "agent_quality": dict(agent_quality),
+            "advisory": list(advisory or []),
+            "versions": dict(versions or {}),
+            "created_at": ts,
+        }
+
+    def list_evaluations(
+        self,
+        owner_id: str,
+        *,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        trace_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(limit, 200))
+        clauses = ["owner_id = ?"]
+        params: list[Any] = [owner_id]
+        if task_id:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if run_id:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if trace_id:
+            clauses.append("trace_id = ?")
+            params.append(trace_id)
+        params.append(limit)
+        where_sql = " AND ".join(clauses)
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM evaluation_records WHERE {where_sql} ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "eval_id": r["eval_id"],
+                "owner_id": r["owner_id"],
+                "task_id": r["task_id"],
+                "run_id": r["run_id"],
+                "trace_id": r["trace_id"],
+                "evaluator_name": r["evaluator_name"],
+                "evaluator_kind": r["evaluator_kind"],
+                "execution_status": r["execution_status"],
+                "quality_verdict": r["quality_verdict"],
+                "critical_failures": json.loads(r["critical_failures_json"] or "[]"),
+                "ai_quality": json.loads(r["ai_quality_json"] or "{}"),
+                "agent_quality": json.loads(r["agent_quality_json"] or "{}"),
+                "advisory": json.loads(r["advisory_json"] or "[]"),
+                "versions": json.loads(r["versions_json"] or "{}"),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
 
     def backup_to(self, destination: Path | str) -> Path:
         dest = Path(destination).resolve()

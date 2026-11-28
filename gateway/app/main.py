@@ -1245,6 +1245,26 @@ def get_workflow_timeline(
     return tl
 
 
+@app.get("/evaluations")
+def list_evaluations(
+    task_id: str | None = None,
+    run_id: str | None = None,
+    trace_id: str | None = None,
+    limit: int = 50,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    """Return owner-scoped AI & Agent quality evaluation records linked to task_id/run_id/trace_id."""
+    return {
+        "evaluations": db.list_evaluations(
+            principal.owner_id,
+            task_id=task_id,
+            run_id=run_id,
+            trace_id=trace_id,
+            limit=limit,
+        )
+    }
+
+
 @app.get("/executions")
 def list_executions(
     limit: int = 50,
