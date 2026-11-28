@@ -274,14 +274,16 @@ class WorkflowAppManager:
         *,
         owner_id: str,
         task_id: str,
+        run_id: str = "",
         step_id: str,
         step_type: str,
         action_payload: dict[str, Any],
     ) -> str:
-        """Compute deterministic SHA-256 hash binding approval to exact action, target, and content."""
+        """Compute deterministic SHA-256 hash binding approval to user, task_id, run_id, activity, target, and exact content."""
         canonical_payload = {
             "owner_id": owner_id,
             "task_id": task_id,
+            "run_id": run_id,
             "step_id": step_id,
             "step_type": step_type,
             "recipient": action_payload.get("recipient"),
@@ -844,6 +846,7 @@ class WorkflowAppManager:
                     params_hash = self.compute_sensitive_action_hash(
                         owner_id=principal.owner_id,
                         task_id=task_id,
+                        run_id=run_id,
                         step_id=s.step_id,
                         step_type=s.step_type,
                         action_payload=action_payload,
@@ -1092,6 +1095,10 @@ class WorkflowAppManager:
         """Atomically verify owner, expiry, and exact SHA-256 content/recipient hash before resuming workflow."""
         ts = now if now is not None else time.time()
         req_id = request_id or f"req_{uuid.uuid4().hex[:12]}"
+        # Agents/workers MUST NEVER self-approve or elevate their own permissions
+        fp_low = (principal.token_fingerprint or "").strip().lower()
+        if fp_low.startswith(("agent", "self_approval", "job_worker", "system_internal")):
+            raise PermissionError("Agents and background workers cannot approve their own sensitive actions.")
 
         with self._db.write_transaction() as conn:
             task_row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
@@ -1137,6 +1144,7 @@ class WorkflowAppManager:
                 recomputed = self.compute_sensitive_action_hash(
                     owner_id=principal.owner_id,
                     task_id=task_id,
+                    run_id=run_id,
                     step_id=step_id,
                     step_type=step_type,
                     action_payload=candidate_payload,

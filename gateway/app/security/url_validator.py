@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+from dataclasses import dataclass, field
 from typing import Callable
 from urllib.parse import urljoin, urlparse
 
@@ -48,7 +49,50 @@ ResolverFn = Callable[[str], list[str]]
 
 
 class URLSecurityError(PermissionError):
-    """Raised when a URL violates SSRF or browser security boundaries."""
+    """Raised when a URL violates SSRF, domain allowlist, or browser security boundaries."""
+
+
+@dataclass(frozen=True)
+class NetworkAccessPolicy:
+    """Explicit domain/protocol/endpoint allowlist with deny-by-default for internal hosts."""
+
+    allowed_schemes: frozenset[str] = field(default_factory=lambda: frozenset({"http", "https"}))
+    allowed_domains: frozenset[str] = field(default_factory=frozenset)
+    allowed_endpoints: frozenset[str] = field(default_factory=frozenset)
+    allow_internal_hosts: frozenset[str] = field(default_factory=frozenset)
+    max_requests: int = 10
+    max_redirects: int = 3
+    max_response_bytes: int = 131_072
+    request_timeout_seconds: float = 8.0
+    max_retries: int = 1
+
+    def domain_allowed(self, hostname: str) -> bool:
+        if not self.allowed_domains:
+            return True
+        host = hostname.strip().lower().rstrip(".")
+        for entry in self.allowed_domains:
+            pat = entry.strip().lower().rstrip(".")
+            if not pat:
+                continue
+            if pat.startswith("*."):
+                suffix = pat[1:]  # ".example.org"
+                if host.endswith(suffix) and len(host) > len(suffix):
+                    return True
+            elif host == pat:
+                return True
+        return False
+
+    def endpoint_allowed(self, url: str) -> bool:
+        if not self.allowed_endpoints:
+            return True
+        low_url = url.strip().lower()
+        return any(low_url.startswith(ep.strip().lower()) for ep in self.allowed_endpoints if ep.strip())
+
+    def internal_host_explicitly_authorized(self, hostname: str, *, has_internal_scope: bool) -> bool:
+        if not has_internal_scope or not self.allow_internal_hosts:
+            return False
+        host = hostname.strip().lower().rstrip(".")
+        return host in {h.strip().lower().rstrip(".") for h in self.allow_internal_hosts if h.strip()}
 
 
 def _default_resolver(hostname: str) -> list[str]:
@@ -95,16 +139,19 @@ def validate_url(
     *,
     resolver: ResolverFn | None = None,
     require_dns_resolution: bool = False,
+    policy: NetworkAccessPolicy | None = None,
+    has_internal_scope: bool = False,
 ) -> str:
-    """Validate a URL against SSRF, localhost, private networks, metadata endpoints, and bad schemes."""
+    """Validate a URL against SSRF, localhost, private networks, metadata endpoints, schemes, and explicit allowlists."""
     cleaned = (url or "").strip()
     if not cleaned:
         raise URLSecurityError("URL cannot be empty.")
 
     parsed = urlparse(cleaned)
     scheme = (parsed.scheme or "").lower()
-    if scheme not in ALLOWED_SCHEMES:
-        raise URLSecurityError(f"Blocked URL scheme '{scheme or 'missing'}'; only http/https allowed.")
+    allowed_schemes = policy.allowed_schemes if policy is not None else ALLOWED_SCHEMES
+    if scheme not in allowed_schemes:
+        raise URLSecurityError(f"Blocked URL scheme '{scheme or 'missing'}'; only {sorted(allowed_schemes)} allowed.")
 
     if parsed.username or parsed.password:
         raise URLSecurityError("URLs containing embedded credentials are not permitted.")
@@ -113,13 +160,29 @@ def validate_url(
     if not hostname:
         raise URLSecurityError("URL must specify a valid hostname.")
 
-    if hostname in BLOCKED_HOSTNAMES or any(hostname.endswith(sfx) for sfx in BLOCKED_SUFFIXES):
-        raise URLSecurityError(f"Blocked internal/local hostname: '{hostname}'.")
+    explicitly_authorized_internal = (
+        policy is not None and policy.internal_host_explicitly_authorized(hostname, has_internal_scope=has_internal_scope)
+    )
+
+    if not explicitly_authorized_internal:
+        if hostname in BLOCKED_HOSTNAMES or any(hostname.endswith(sfx) for sfx in BLOCKED_SUFFIXES):
+            raise URLSecurityError(f"Blocked internal/local hostname: '{hostname}'.")
+
+    # Enforce explicit domain & endpoint allowlists whenever configured
+    if policy is not None:
+        if not explicitly_authorized_internal and not policy.domain_allowed(hostname):
+            raise URLSecurityError(
+                f"Hostname '{hostname}' is not in the allowed network domains allowlist."
+            )
+        if not policy.endpoint_allowed(cleaned):
+            raise URLSecurityError(
+                f"Endpoint '{cleaned}' is not in the allowed network endpoints allowlist."
+            )
 
     # Direct IP literal check (handles IPv4, decimal/hex/octal handled via socket/ipaddress, IPv6)
     try:
         ipaddress.ip_address(hostname)
-        if _is_blocked_ip(hostname):
+        if not explicitly_authorized_internal and _is_blocked_ip(hostname):
             raise URLSecurityError(f"Blocked non-public IP address: '{hostname}'.")
         return cleaned
     except ValueError:
@@ -130,15 +193,16 @@ def validate_url(
         raise URLSecurityError(f"Blocked obfuscated numeric host: '{hostname}'.")
 
     # DNS resolution check to prevent DNS rebinding to private/loopback/metadata IPs
-    resolve_fn = resolver if resolver is not None else _default_resolver
-    resolved_ips = resolve_fn(hostname)
-    if require_dns_resolution and not resolved_ips:
-        raise URLSecurityError(f"Hostname could not be resolved: '{hostname}'.")
-    for ip_str in resolved_ips:
-        if _is_blocked_ip(ip_str):
-            raise URLSecurityError(
-                f"Hostname '{hostname}' resolved to blocked non-public IP '{ip_str}'."
-            )
+    if not explicitly_authorized_internal:
+        resolve_fn = resolver if resolver is not None else _default_resolver
+        resolved_ips = resolve_fn(hostname)
+        if require_dns_resolution and not resolved_ips:
+            raise URLSecurityError(f"Hostname could not be resolved: '{hostname}'.")
+        for ip_str in resolved_ips:
+            if _is_blocked_ip(ip_str):
+                raise URLSecurityError(
+                    f"Hostname '{hostname}' resolved to blocked non-public IP '{ip_str}'."
+                )
 
     return cleaned
 
@@ -148,10 +212,17 @@ def validate_redirect(
     location: str,
     *,
     resolver: ResolverFn | None = None,
+    policy: NetworkAccessPolicy | None = None,
+    has_internal_scope: bool = False,
 ) -> str:
-    """Validate an HTTP redirect target (resolving relative locations safely)."""
+    """Validate an HTTP redirect target against SSRF AND active domain/endpoint allowlist."""
     target = urljoin(from_url, location)
-    return validate_url(target, resolver=resolver)
+    return validate_url(
+        target,
+        resolver=resolver,
+        policy=policy,
+        has_internal_scope=has_internal_scope,
+    )
 
 
 def extract_and_validate_urls(

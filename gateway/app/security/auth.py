@@ -15,28 +15,58 @@ from fastapi import Depends, HTTPException, Request, status
 
 from app.config import settings
 
-# Granular Phase 4 capability permissions (read & draft enabled by default; sensitive actions opt-in + approval-gated)
-SAFE_READ_DRAFT_SCOPES = frozenset(
+# Least-privilege starter scopes (enabled by default for bounded local + read-only web work)
+LEAST_PRIVILEGE_STARTER_SCOPES = frozenset(
     {
-        "browser.search",
+        "filesystem.workspace.read",
+        "filesystem.workspace.write",
+        "process.allowlisted.test",
+        "network.search.read",
         "browser.read",
-        "files.create",
-        "code.run_allowlisted_tests",
-        "email.read",
-        "email.draft",
+        "browser.search",
     }
 )
 
-SENSITIVE_ACTION_SCOPES = frozenset(
+# Explicitly deferred high-risk scopes (NEVER granted by default; require explicit delegation + approval)
+DEFERRED_HIGH_RISK_SCOPES = frozenset(
     {
+        "filesystem.home.read",
+        "process.shell.free",
+        "network.internal",
         "browser.fill_form",
         "email.send",
-        "files.upload",
-        "app.submit",
-        "app.publish",
-        "app.purchase",
-        "app.delete",
+        "payments.execute",
+        "publish.deploy",
+        "system.package.install",
+        "system.env.modify",
+        "system.privileged.exec",
     }
+)
+
+# Granular Phase 4 capability permissions (read & draft enabled by default; sensitive actions opt-in + approval-gated)
+SAFE_READ_DRAFT_SCOPES = (
+    LEAST_PRIVILEGE_STARTER_SCOPES
+    | frozenset(
+        {
+            "files.create",
+            "code.run_allowlisted_tests",
+            "email.read",
+            "email.draft",
+        }
+    )
+)
+
+SENSITIVE_ACTION_SCOPES = (
+    DEFERRED_HIGH_RISK_SCOPES
+    | frozenset(
+        {
+            "files.upload",
+            "app.submit",
+            "app.publish",
+            "app.purchase",
+            "app.delete",
+        }
+    )
 )
 
 ALL_GRANULAR_SCOPES = SAFE_READ_DRAFT_SCOPES | SENSITIVE_ACTION_SCOPES

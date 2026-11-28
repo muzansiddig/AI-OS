@@ -170,6 +170,68 @@ class CommandPolicyError(PermissionError):
     """Raised when a command violates the allowlisted execution policy."""
 
 
+class ProcessTracker:
+    """Tracks active child processes spawned by AI-OS so timeouts/cancellations leave zero orphan daemons."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[int, subprocess.Popen[str]] = {}
+
+    def register(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            self._active[int(proc.pid)] = proc
+
+    def unregister(self, pid: int) -> None:
+        with self._lock:
+            self._active.pop(int(pid), None)
+
+    def active_pids(self) -> list[int]:
+        with self._lock:
+            return sorted(self._active.keys())
+
+    def terminate_all(self) -> int:
+        with self._lock:
+            procs = list(self._active.values())
+        killed = 0
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.kill()
+                    killed += 1
+            except Exception:
+                pass
+        return killed
+
+
+process_tracker = ProcessTracker()
+
+
+def detect_process_privilege_posture() -> dict[str, object]:
+    """Honestly detect whether the Gateway process runs as a limited user vs elevated admin/root."""
+    elevated = False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+        except Exception:
+            elevated = False
+    else:
+        try:
+            elevated = os.geteuid() == 0  # type: ignore[attr-defined]
+        except AttributeError:
+            elevated = False
+    return {
+        "elevated_admin_or_root": elevated,
+        "recommended_posture": "limited_user_process",
+        "warning": (
+            "Process is running with elevated admin/root privileges; run AI-OS under a limited user account."
+            if elevated
+            else None
+        ),
+    }
+
+
 def detect_sandbox_status() -> SandboxStatus:
     """Report honestly whether OS-level sandboxing is actually enforceable in this environment."""
     requested_mode = settings.sandbox_mode
@@ -340,6 +402,7 @@ def run_allowlisted_subprocess(
         env=scrubbed_environment(resolved_cwd, extra=extra_env),
         creationflags=creationflags,
     )
+    process_tracker.register(proc)
     hjob = _attach_windows_job_limits(proc.pid, max_memory_mb=max_memory_mb)
     deadline = time.monotonic() + max(0.1, float(timeout))
     timed_out = False
@@ -386,4 +449,5 @@ def run_allowlisted_subprocess(
             resource_limits_applied=(hjob is not None),
         )
     finally:
+        process_tracker.unregister(proc.pid)
         _close_windows_job(hjob)

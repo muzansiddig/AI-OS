@@ -32,8 +32,17 @@ PROTECTED_PATH_PREFIXES = (
     ".aws",
     ".gnupg",
     ".kube",
+    "$recycle.bin",
+    ".trash",
+    ".local/share/trash",
     "logs",
     "runtime_data",
+    "windows/system32",
+    "etc/shadow",
+    "etc/passwd",
+    "appdata/roaming/microsoft/credentials",
+    "appdata/local/google/chrome/user data",
+    ".mozilla/firefox",
 )
 
 _PROTECTED_FILENAMES = {

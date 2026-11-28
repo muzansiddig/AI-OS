@@ -92,6 +92,7 @@ _SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 class WebResearchConfig:
     max_results: int = 3
     max_pages: int = 3
+    max_requests: int = 6
     max_bytes_per_page: int = 131_072  # 128 KB
     max_snippet_chars: int = 600
     request_timeout_seconds: float = 8.0
@@ -99,11 +100,29 @@ class WebResearchConfig:
     max_redirects: int = HARD_MAX_REDIRECTS
     min_host_delay_seconds: float = 0.2
     respect_robots_txt: bool = True
+    allowed_domains: tuple[str, ...] = ()
+
+    def domain_allowed(self, url: str) -> bool:
+        if not self.allowed_domains:
+            return True
+        host = (urlparse(url).hostname or "").strip().lower().rstrip(".")
+        for entry in self.allowed_domains:
+            pat = entry.strip().lower().rstrip(".")
+            if not pat:
+                continue
+            if pat.startswith("*."):
+                sfx = pat[1:]
+                if host.endswith(sfx) and len(host) > len(sfx):
+                    return True
+            elif host == pat:
+                return True
+        return False
 
     def bounded(self) -> "WebResearchConfig":
         return WebResearchConfig(
             max_results=max(1, min(int(self.max_results), HARD_MAX_RESULTS)),
             max_pages=max(1, min(int(self.max_pages), HARD_MAX_PAGES)),
+            max_requests=max(1, min(int(self.max_requests), 10)),
             max_bytes_per_page=max(1024, min(int(self.max_bytes_per_page), HARD_MAX_BYTES_PER_PAGE)),
             max_snippet_chars=max(100, min(int(self.max_snippet_chars), HARD_MAX_SNIPPET_CHARS)),
             request_timeout_seconds=max(0.2, min(float(self.request_timeout_seconds), HARD_MAX_REQUEST_TIMEOUT_S)),
@@ -111,6 +130,7 @@ class WebResearchConfig:
             max_redirects=max(0, min(int(self.max_redirects), HARD_MAX_REDIRECTS)),
             min_host_delay_seconds=max(0.0, min(float(self.min_host_delay_seconds), 5.0)),
             respect_robots_txt=bool(self.respect_robots_txt),
+            allowed_domains=tuple(str(d).strip().lower() for d in self.allowed_domains if str(d).strip()),
         )
 
 
@@ -460,6 +480,12 @@ class SafeWebResearchEngine:
                                     502,
                                 )
                             next_url = validate_public_url(urljoin(current_url, loc))
+                            if not cfg.domain_allowed(next_url):
+                                raise ServiceExecutionError(
+                                    "redirect_domain_blocked",
+                                    f"Blocked redirect to disallowed domain: '{next_url}'.",
+                                    403,
+                                )
                             redirects.append(next_url)
                             current_url = next_url
                             continue
@@ -591,7 +617,23 @@ class SafeWebResearchEngine:
                 )
                 break
 
+            if not cfg.domain_allowed(cand.url):
+                blocked_sources.append(
+                    {"url": cand.url, "code": "domain_not_allowed", "reason": "Domain is not in the configured network allowlist."}
+                )
+                last_error = ServiceExecutionError(
+                    "domain_not_allowed",
+                    f"Blocked '{cand.url}': domain is not in the allowed_domains allowlist.",
+                    403,
+                )
+                continue
+
             pages_attempted += 1
+            if pages_attempted > cfg.max_requests:
+                blocked_sources.append(
+                    {"url": cand.url, "code": "max_requests_exceeded", "reason": "Exceeded maximum allowed HTTP request budget."}
+                )
+                break
             if cfg.respect_robots_txt:
                 allowed_by_robots = await self._robots_checker(cand.url, min(3.0, rem))
                 if not allowed_by_robots:

@@ -8,7 +8,43 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from app.connectors.email_connector import ConnectorUnavailableError
-from app.security.url_validator import validate_url
+from app.security.url_validator import NetworkAccessPolicy, validate_url
+
+# Sensitive credential/financial field names that MUST NEVER be submitted automatically on untrusted pages
+_SENSITIVE_FORM_FIELDS = frozenset(
+    {
+        "password",
+        "passwd",
+        "passcode",
+        "otp",
+        "mfa",
+        "mfa_code",
+        "totp",
+        "cookie",
+        "cookies",
+        "session_token",
+        "api_key",
+        "secret",
+        "credit_card",
+        "card_number",
+        "cvv",
+        "cvc",
+        "ssn",
+    }
+)
+
+
+def assert_no_sensitive_form_credentials(user_fields: dict[str, str]) -> None:
+    """Stop and require human intervention if a form requests passwords, MFA, cookies, or payment secrets."""
+    for key in user_fields:
+        kl = str(key).strip().lower()
+        if kl in _SENSITIVE_FORM_FIELDS or any(
+            bad in kl for bad in ("password", "cookie", "cvv", "credit_card", "mfa", "otp", "secret")
+        ):
+            raise FormChallengeError(
+                "sensitive_credential_gate",
+                f"Form requests sensitive credential/payment field '{key}'; stopped for manual human entry.",
+            )
 
 
 class FormChallengeError(PermissionError):
@@ -74,12 +110,19 @@ class UnconfiguredFormConnector(FormSubmissionConnector):
 
 
 class MockFormConnector(FormSubmissionConnector):
-    """Safe offline mock form connector for deterministic testing (supports CAPTCHA/MFA simulation)."""
+    """Safe offline mock form connector for deterministic testing (supports CAPTCHA/MFA & isolated browser profile)."""
 
     provider_name = "mock_form"
+    browser_profile_mode = "isolated_ephemeral"
 
-    def __init__(self, *, challenge_urls: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        challenge_urls: dict[str, str] | None = None,
+        network_policy: NetworkAccessPolicy | None = None,
+    ) -> None:
         self._challenge_urls: dict[str, str] = dict(challenge_urls or {})
+        self._network_policy = network_policy
         self.submissions: list[dict[str, Any]] = []
 
     def is_configured(self) -> bool:
@@ -100,11 +143,16 @@ class MockFormConnector(FormSubmissionConnector):
         form_url: str,
         user_fields: dict[str, str],
     ) -> dict[str, Any]:
-        safe_url = validate_url(form_url)
+        safe_url = validate_url(form_url, policy=self._network_policy)
         self._check_challenge(safe_url)
+        assert_no_sensitive_form_credentials(user_fields)
         return {
             "form_url": safe_url,
             "fields": {str(k): str(v) for k, v in user_fields.items()},
+            "browser_profile": self.browser_profile_mode,
+            "cookies_returned": False,
+            "allow_external_storage": False,
+            "allow_external_sharing": False,
             "status": "ready_for_review",
             "submitted": False,
         }
@@ -116,13 +164,17 @@ class MockFormConnector(FormSubmissionConnector):
         form_url: str,
         user_fields: dict[str, str],
     ) -> dict[str, Any]:
-        safe_url = validate_url(form_url)
+        safe_url = validate_url(form_url, policy=self._network_policy)
         self._check_challenge(safe_url)
+        assert_no_sensitive_form_credentials(user_fields)
         rec = {
             "submission_id": f"sub_{uuid.uuid4().hex[:10]}",
             "owner_id": owner_id,
             "form_url": safe_url,
             "fields": {str(k): str(v) for k, v in user_fields.items()},
+            "browser_profile": self.browser_profile_mode,
+            "allow_external_storage": False,
+            "allow_external_sharing": False,
             "status": "submitted",
             "submitted_at": round(time.time(), 3),
         }
