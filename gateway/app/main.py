@@ -47,6 +47,11 @@ from app.orchestration.model_scheduler import model_scheduler
 from app.orchestration.orchestrator import orchestrator
 from app.orchestration.tool_executor import LocalToolExecutor
 from app.orchestration.tool_registry import tool_registry
+from app.orchestration.workflow_manager import (
+    WorkflowApprovalDecision,
+    WorkflowPlanRequest,
+    workflow_manager,
+)
 from app.schemas.errors import ErrorResponse, sanitize_error_message
 from app.schemas.request import (
     AgencyRunRequest,
@@ -1170,6 +1175,74 @@ def get_trace_detail(
     if trace is None:
         raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
     return trace
+
+
+@app.post("/workflows/preview")
+def preview_workflow(
+    request: WorkflowPlanRequest,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    """Validate a multi-step DAG workflow and show required permissions & sensitive operations before running."""
+    try:
+        return workflow_manager.preview_workflow(principal=principal, request=request)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/workflows/run")
+def run_workflow(
+    request: WorkflowPlanRequest,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    """Run an approval-gated multi-step workflow using TaskPlanner DAG validation and EventBus tracing."""
+    _check_kill_switch()
+    cur_trace = trace_id_var.get()
+    try:
+        return workflow_manager.start_workflow(
+            principal=principal,
+            request=request,
+            request_id=request_id_var.get(),
+            trace_id=None if cur_trace == "-" else cur_trace,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/workflows/{task_id}/approvals/{approval_id}")
+def decide_workflow_approval(
+    task_id: str,
+    approval_id: str,
+    body: WorkflowApprovalDecision,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    """Approve or reject an expiring, action-bound workflow approval."""
+    _check_kill_switch()
+    try:
+        return workflow_manager.decide_workflow_approval(
+            principal=principal,
+            task_id=task_id,
+            approval_id=approval_id,
+            decision=body.decision,
+            request_id=request_id_var.get(),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/workflows/{task_id}/timeline")
+def get_workflow_timeline(
+    task_id: str,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    """Return grounded workflow timeline, step results, sources, files, approvals, and spans."""
+    tl = workflow_manager.get_workflow_timeline(principal.owner_id, task_id)
+    if tl is None:
+        raise HTTPException(status_code=404, detail=f"Workflow task '{task_id}' not found.")
+    return tl
 
 
 @app.get("/executions")

@@ -15,16 +15,45 @@ from fastapi import Depends, HTTPException, Request, status
 
 from app.config import settings
 
-DEFAULT_SCOPES = frozenset(
+# Granular Phase 4 capability permissions (read & draft enabled by default; sensitive actions opt-in + approval-gated)
+SAFE_READ_DRAFT_SCOPES = frozenset(
     {
-        "chat",
-        "memory",
-        "tasks",
-        "approvals",
-        "artifacts",
-        "services",
-        "self_improvement",
+        "browser.search",
+        "browser.read",
+        "files.create",
+        "code.run_allowlisted_tests",
+        "email.read",
+        "email.draft",
     }
+)
+
+SENSITIVE_ACTION_SCOPES = frozenset(
+    {
+        "browser.fill_form",
+        "email.send",
+        "files.upload",
+        "app.submit",
+        "app.publish",
+        "app.purchase",
+        "app.delete",
+    }
+)
+
+ALL_GRANULAR_SCOPES = SAFE_READ_DRAFT_SCOPES | SENSITIVE_ACTION_SCOPES
+
+DEFAULT_SCOPES = (
+    frozenset(
+        {
+            "chat",
+            "memory",
+            "tasks",
+            "approvals",
+            "artifacts",
+            "services",
+            "self_improvement",
+        }
+    )
+    | SAFE_READ_DRAFT_SCOPES
 )
 
 
