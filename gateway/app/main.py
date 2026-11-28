@@ -1012,12 +1012,14 @@ def execute_local_tool(
     principal: Principal = Depends(require_principal("chat")),
 ):
     _check_kill_switch()
+    cur_trace = trace_id_var.get()
     outcome = agency_manager.tool_executor.execute(
         tool_name=tool_name,
         arguments=body.arguments,
         principal=principal,
         session_id=body.session_id,
         request_id=request_id_var.get(),
+        trace_id=None if cur_trace == "-" else cur_trace,
         agent_id="api_caller",
     )
     if not outcome.success:
