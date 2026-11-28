@@ -34,7 +34,11 @@ class AgentDispatchInput(BaseModel):
 class BrowserToolInput(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=8_000)
     url: str | None = Field(default=None, max_length=2048)
+    urls: list[str] | None = Field(default=None, max_length=5)
     workspace: str | None = Field(default=None, max_length=512)
+    max_results: int = Field(default=3, ge=1, le=5)
+    max_pages: int = Field(default=3, ge=1, le=5)
+    max_snippet_chars: int = Field(default=600, ge=100, le=1200)
 
 
 @dataclass(frozen=True)
@@ -116,9 +120,9 @@ class ToolRegistry:
             ),
             ToolSpec(
                 tool_id="browser_use",
-                description="SSRF-filtered web browsing and information extraction.",
+                description="SSRF-filtered safe web search, bounded page reading, and evidence extraction with source links.",
                 input_model=BrowserToolInput,
-                output_description="Untrusted webpage content wrapped with security policy notice.",
+                output_description="Untrusted web research evidence (title, url, collected_at, bounded snippet, source_tool) and grounded summary.",
                 required_permissions=("chat",),
                 risk_level=RiskLevel.MEDIUM,
                 timeout_seconds=120.0,

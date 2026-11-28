@@ -51,11 +51,12 @@ def root():
 @app.get("/health")
 def health():
     return {
-        "status": "healthy" if adapter.sdk_available else "degraded",
+        "status": "healthy" if (adapter.safe_web_research_available or adapter.sdk_available) else "degraded",
         "service": "browser_use",
         "model": adapter.model,
         "ollama_base_url": adapter.ollama_base_url,
         "sdk_available": adapter.sdk_available,
+        "safe_web_research_available": adapter.safe_web_research_available,
         "concurrency": {
             "active": adapter.guard.active_count(),
             "max": adapter.guard.max_concurrency,
@@ -71,8 +72,20 @@ def capabilities():
 @app.post("/chat")
 async def chat(
     request: AgentTaskRequest,
+    http_request: Request,
     _req_id: str = Depends(adapter.guard.verify_internal_request),
 ):
+    trace_ctx = {
+        k: v
+        for k, v in {
+            "trace_id": http_request.headers.get("x-trace-id", ""),
+            "traceparent": http_request.headers.get("traceparent", ""),
+            "task_id": http_request.headers.get("x-ai-os-task-id", ""),
+            "run_id": http_request.headers.get("x-ai-os-run-id", ""),
+            "step_id": http_request.headers.get("x-ai-os-step-id", ""),
+        }.items()
+        if v
+    }
     return await adapter.chat(
         prompt=request.prompt,
         context=request.context,
@@ -80,6 +93,7 @@ async def chat(
         workspace=request.workspace,
         previous_results=request.previous_results,
         task_id=request.task_id,
+        trace_context=trace_ctx,
     )
 
 

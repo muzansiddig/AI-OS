@@ -255,6 +255,40 @@ class VerificationEngine:
         if inner_failed:
             defects.append(f"Step '{step_id}' ({service_name}) payload status indicates failure: {data.get('status')}.")
 
+        # Independently verify web_research source provenance (no silent success on empty/ungrounded sources)
+        if service_name == "browser_use" and isinstance(data, dict):
+            inner_res = data.get("result")
+            if isinstance(inner_res, dict) and inner_res.get("mode") == "web_research":
+                sources = inner_res.get("sources")
+                valid_sources = isinstance(sources, list) and len(sources) > 0
+                checks.append(
+                    {
+                        "check": "web_research_non_empty_sources",
+                        "passed": valid_sources,
+                        "source_count": len(sources) if isinstance(sources, list) else 0,
+                    }
+                )
+                if not valid_sources:
+                    defects.append(
+                        f"Step '{step_id}' (browser_use) returned web_research result without any verified sources."
+                    )
+                else:
+                    for idx, src in enumerate(sources, start=1):
+                        if not isinstance(src, dict):
+                            defects.append(f"Step '{step_id}' source #{idx} is not a structured object.")
+                            continue
+                        u = str(src.get("url") or "").strip()
+                        if not (u.startswith("http://") or u.startswith("https://")):
+                            defects.append(f"Step '{step_id}' source #{idx} has invalid or missing URL.")
+                        if not str(src.get("source_tool") or "").strip():
+                            defects.append(f"Step '{step_id}' source #{idx} is missing source_tool metadata.")
+                        if src.get("collected_at") is None:
+                            defects.append(f"Step '{step_id}' source #{idx} is missing collected_at timestamp.")
+                        if src.get("trusted") is not False:
+                            defects.append(
+                                f"Step '{step_id}' source #{idx} must be explicitly marked trusted=False (untrusted external data)."
+                            )
+
         # Independently verify claimed artifact files exist on disk when paths are reported
         if isinstance(data, dict) and isinstance(data.get("artifacts"), list):
             for raw_art in data["artifacts"]:

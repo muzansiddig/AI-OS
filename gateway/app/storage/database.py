@@ -1,4 +1,4 @@
-"""Lightweight local-first SQLite storage with WAL mode, versioned migrations (v1-v7), FTS5 indexing, bounded pooling, atomic BEGIN IMMEDIATE writes, SAVEPOINT nesting, and backup support."""
+"""Lightweight local-first SQLite storage with WAL mode, versioned migrations (v1-v9), FTS5 indexing, bounded pooling, atomic BEGIN IMMEDIATE writes, SAVEPOINT nesting, and backup support."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any, Iterator
 
 from app.config import settings
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 10
 
 _MIGRATION_V1 = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -323,6 +323,84 @@ END;
 """
 
 _MIGRATION_V8 = """
+-- Trace Architecture: task_runs, execution_spans, and run/trace correlation on agent_executions & execution_events
+CREATE TABLE IF NOT EXISTS task_runs (
+    run_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    trace_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'RUNNING',
+    error TEXT,
+    started_at REAL NOT NULL,
+    ended_at REAL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_runs_task ON task_runs(task_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_runs_owner ON task_runs(owner_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_task_runs_trace ON task_runs(trace_id);
+
+ALTER TABLE agent_executions ADD COLUMN run_id TEXT;
+ALTER TABLE agent_executions ADD COLUMN step_id TEXT;
+ALTER TABLE agent_executions ADD COLUMN parent_span_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_exec_run ON agent_executions(run_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_exec_trace ON agent_executions(trace_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS execution_spans (
+    span_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL,
+    parent_span_id TEXT,
+    owner_id TEXT NOT NULL,
+    task_id TEXT,
+    run_id TEXT,
+    step_id TEXT,
+    name TEXT NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'execution',
+    status TEXT NOT NULL DEFAULT 'ok',
+    duration_ms REAL NOT NULL DEFAULT 0.0,
+    error TEXT,
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    started_at REAL NOT NULL,
+    ended_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spans_trace ON execution_spans(trace_id, started_at ASC);
+CREATE INDEX IF NOT EXISTS idx_spans_run ON execution_spans(run_id, started_at ASC);
+CREATE INDEX IF NOT EXISTS idx_spans_owner ON execution_spans(owner_id, started_at DESC);
+
+ALTER TABLE execution_events ADD COLUMN task_id TEXT;
+ALTER TABLE execution_events ADD COLUMN run_id TEXT;
+ALTER TABLE execution_events ADD COLUMN trace_id TEXT;
+ALTER TABLE execution_events ADD COLUMN step_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_exec_events_trace ON execution_events(trace_id, seq ASC);
+"""
+
+_MIGRATION_V9 = """
+-- Cross-cutting AI & Agent Quality Evaluation Records (linked to task_id, run_id, trace_id; zero secrets)
+CREATE TABLE IF NOT EXISTS evaluation_records (
+    eval_id TEXT PRIMARY KEY,
+    owner_id TEXT NOT NULL,
+    task_id TEXT,
+    run_id TEXT,
+    trace_id TEXT,
+    evaluator_name TEXT NOT NULL,
+    evaluator_kind TEXT NOT NULL DEFAULT 'deterministic',
+    execution_status TEXT NOT NULL,
+    quality_verdict TEXT NOT NULL,
+    critical_failures_json TEXT NOT NULL DEFAULT '[]',
+    ai_quality_json TEXT NOT NULL DEFAULT '{}',
+    agent_quality_json TEXT NOT NULL DEFAULT '{}',
+    advisory_json TEXT NOT NULL DEFAULT '[]',
+    versions_json TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evals_owner ON evaluation_records(owner_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_evals_task ON evaluation_records(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_evals_run ON evaluation_records(run_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_evals_trace ON evaluation_records(trace_id, created_at DESC);
+"""
+
+_MIGRATION_V10 = """
 -- Visual Desktop Control: owner-delegated desktop sessions, independent scoped permissions, step audit trail, and separate sensitive action approvals
 CREATE TABLE IF NOT EXISTS desktop_sessions (
     session_id TEXT PRIMARY KEY,
@@ -603,6 +681,8 @@ class Database:
                 (6, _MIGRATION_V6),
                 (7, _MIGRATION_V7),
                 (8, _MIGRATION_V8),
+                (9, _MIGRATION_V9),
+                (10, _MIGRATION_V10),
             ):
                 row = conn.execute(
                     "SELECT version FROM schema_migrations WHERE version = ?", (version,)
@@ -669,24 +749,30 @@ class Database:
         duration_ms: float,
         attempt: int = 1,
         task_id: str | None = None,
+        run_id: str | None = None,
+        step_id: str | None = None,
+        parent_span_id: str | None = None,
         job_id: str | None = None,
         status_code: int | None = None,
         error_code: str | None = None,
     ) -> None:
-        with self.connection() as conn:
+        with self.write_transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO agent_executions (
-                    execution_id, trace_id, span_id, owner_id, task_id, job_id,
+                    execution_id, trace_id, span_id, parent_span_id, owner_id, task_id, run_id, step_id, job_id,
                     service_name, attempt, status, status_code, duration_ms, error_code, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     execution_id,
                     trace_id,
                     span_id,
+                    parent_span_id,
                     owner_id,
                     task_id,
+                    run_id,
+                    step_id,
                     job_id,
                     service_name,
                     attempt,
@@ -698,19 +784,301 @@ class Database:
                 ),
             )
 
-    def list_agent_executions(self, owner_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    def list_agent_executions(
+        self,
+        owner_id: str,
+        limit: int = 50,
+        *,
+        run_id: str | None = None,
+        trace_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 200))
+        clauses = ["owner_id = ?"]
+        params: list[Any] = [owner_id]
+        if run_id:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if trace_id:
+            clauses.append("trace_id = ?")
+            params.append(trace_id)
+        params.append(limit)
+        where_sql = " AND ".join(clauses)
         with self.connection() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM agent_executions
-                WHERE owner_id = ?
+                WHERE {where_sql}
                 ORDER BY created_at DESC
                 LIMIT ?
                 """,
-                (owner_id, limit),
+                tuple(params),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # --- Task Runs & Trace Spans (AI Observability — Trace Architecture) ---
+
+    def create_task_run(
+        self,
+        *,
+        run_id: str,
+        task_id: str,
+        owner_id: str,
+        session_id: str,
+        trace_id: str,
+        status: str = "RUNNING",
+        started_at: float | None = None,
+    ) -> dict[str, Any]:
+        ts = started_at if started_at is not None else time.time()
+        with self.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO task_runs (
+                    run_id, task_id, owner_id, session_id, trace_id,
+                    status, error, started_at, ended_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?)
+                """,
+                (run_id, task_id, owner_id, session_id, trace_id, status, ts, ts, ts),
+            )
+        return {
+            "run_id": run_id,
+            "task_id": task_id,
+            "owner_id": owner_id,
+            "session_id": session_id,
+            "trace_id": trace_id,
+            "status": status,
+            "error": None,
+            "started_at": ts,
+            "ended_at": None,
+            "created_at": ts,
+            "updated_at": ts,
+        }
+
+    def update_task_run(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        error: str | None = None,
+        ended_at: float | None = None,
+    ) -> bool:
+        now = time.time()
+        done_ts = ended_at
+        if done_ts is None and status in {"COMPLETED", "FAILED", "CANCELLED", "WAITING_FOR_APPROVAL"}:
+            done_ts = now
+        with self.write_transaction() as conn:
+            if status == "CANCELLED":
+                cur = conn.execute(
+                    """
+                    UPDATE task_runs
+                    SET status = ?, error = COALESCE(?, error), ended_at = COALESCE(?, ended_at), updated_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (status, error, done_ts, now, run_id),
+                )
+            else:
+                # Never allow a late completion/failure to overwrite a CANCELLED run
+                cur = conn.execute(
+                    """
+                    UPDATE task_runs
+                    SET status = ?, error = ?, ended_at = COALESCE(?, ended_at), updated_at = ?
+                    WHERE run_id = ? AND status != 'CANCELLED'
+                    """,
+                    (status, error, done_ts, now, run_id),
+                )
+            return cur.rowcount > 0
+
+    def cancel_active_runs_for_task(self, task_id: str, *, error: str = "Cancelled by user.") -> int:
+        now = time.time()
+        with self.write_transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE task_runs
+                SET status = 'CANCELLED', error = ?, ended_at = COALESCE(ended_at, ?), updated_at = ?
+                WHERE task_id = ? AND status NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')
+                """,
+                (error, now, now, task_id),
+            )
+            return cur.rowcount
+
+    def get_task_run(self, owner_id: str, run_id: str) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM task_runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is None:
+            return None
+        if str(row["owner_id"]) != owner_id:
+            raise PermissionError("Task run belongs to a different principal.")
+        return dict(row)
+
+    def list_task_runs(
+        self,
+        owner_id: str,
+        *,
+        task_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(limit, 200))
+        with self.connection() as conn:
+            if task_id:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM task_runs
+                    WHERE owner_id = ? AND task_id = ?
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                    """,
+                    (owner_id, task_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM task_runs
+                    WHERE owner_id = ?
+                    ORDER BY started_at DESC
+                    LIMIT ?
+                    """,
+                    (owner_id, limit),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_execution_span(
+        self,
+        *,
+        span_id: str,
+        trace_id: str,
+        owner_id: str,
+        name: str,
+        parent_span_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        step_id: str | None = None,
+        stage: str = "execution",
+        status: str = "ok",
+        duration_ms: float = 0.0,
+        error: str | None = None,
+        attributes: dict[str, Any] | None = None,
+        started_at: float | None = None,
+        ended_at: float | None = None,
+    ) -> None:
+        end_ts = ended_at if ended_at is not None else time.time()
+        start_ts = started_at if started_at is not None else max(0.0, end_ts - (float(duration_ms) / 1000.0))
+        with self.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO execution_spans (
+                    span_id, trace_id, parent_span_id, owner_id, task_id, run_id, step_id,
+                    name, stage, status, duration_ms, error, attributes_json, started_at, ended_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    span_id,
+                    trace_id,
+                    parent_span_id,
+                    owner_id,
+                    task_id,
+                    run_id,
+                    step_id,
+                    name,
+                    stage,
+                    status,
+                    round(float(duration_ms), 2),
+                    error[:500] if error else None,
+                    json.dumps(attributes or {}, ensure_ascii=False, default=str),
+                    start_ts,
+                    end_ts,
+                ),
+            )
+
+    def get_trace(self, owner_id: str, trace_id: str) -> dict[str, Any] | None:
+        """Fetch correlated runs, spans, agent executions, and events for a trace_id with strict ownership check."""
+        with self.connection() as conn:
+            owners_found: set[str] = set()
+            for query in (
+                "SELECT DISTINCT owner_id FROM task_runs WHERE trace_id = ?",
+                "SELECT DISTINCT owner_id FROM execution_spans WHERE trace_id = ?",
+                "SELECT DISTINCT owner_id FROM agent_executions WHERE trace_id = ?",
+                "SELECT DISTINCT owner_id FROM execution_events WHERE trace_id = ?",
+            ):
+                for r in conn.execute(query, (trace_id,)).fetchall():
+                    if r["owner_id"]:
+                        owners_found.add(str(r["owner_id"]))
+
+            if not owners_found:
+                return None
+            if any(o != owner_id for o in owners_found):
+                raise PermissionError("Trace belongs to a different principal.")
+
+            run_rows = conn.execute(
+                "SELECT * FROM task_runs WHERE owner_id = ? AND trace_id = ? ORDER BY started_at ASC",
+                (owner_id, trace_id),
+            ).fetchall()
+            span_rows = conn.execute(
+                "SELECT * FROM execution_spans WHERE owner_id = ? AND trace_id = ? ORDER BY started_at ASC",
+                (owner_id, trace_id),
+            ).fetchall()
+            exec_rows = conn.execute(
+                "SELECT * FROM agent_executions WHERE owner_id = ? AND trace_id = ? ORDER BY created_at ASC",
+                (owner_id, trace_id),
+            ).fetchall()
+            ev_rows = conn.execute(
+                """
+                SELECT seq, event_id, stream_id, stream_type, owner_id, stage, event_type,
+                       status, agent_id, task_id, run_id, trace_id, step_id, payload_json, created_at
+                FROM execution_events
+                WHERE owner_id = ? AND trace_id = ?
+                ORDER BY seq ASC
+                """,
+                (owner_id, trace_id),
+            ).fetchall()
+
+        spans = []
+        for s in span_rows:
+            spans.append(
+                {
+                    "span_id": s["span_id"],
+                    "trace_id": s["trace_id"],
+                    "parent_span_id": s["parent_span_id"],
+                    "owner_id": s["owner_id"],
+                    "task_id": s["task_id"],
+                    "run_id": s["run_id"],
+                    "step_id": s["step_id"],
+                    "name": s["name"],
+                    "stage": s["stage"],
+                    "status": s["status"],
+                    "duration_ms": s["duration_ms"],
+                    "error": s["error"],
+                    "attributes": json.loads(s["attributes_json"] or "{}"),
+                    "started_at": s["started_at"],
+                    "ended_at": s["ended_at"],
+                }
+            )
+        events = []
+        for e in ev_rows:
+            events.append(
+                {
+                    "seq": int(e["seq"]),
+                    "event_id": str(e["event_id"]),
+                    "stream_id": str(e["stream_id"]),
+                    "stream_type": str(e["stream_type"]),
+                    "owner_id": str(e["owner_id"]),
+                    "stage": str(e["stage"]),
+                    "event_type": str(e["event_type"]),
+                    "status": str(e["status"]),
+                    "agent_id": e["agent_id"],
+                    "task_id": e["task_id"],
+                    "run_id": e["run_id"] or str(e["stream_id"]),
+                    "trace_id": e["trace_id"],
+                    "step_id": e["step_id"],
+                    "payload": json.loads(e["payload_json"] or "{}"),
+                    "timestamp": float(e["created_at"]),
+                }
+            )
+        return {
+            "trace_id": trace_id,
+            "runs": [dict(r) for r in run_rows],
+            "spans": spans,
+            "executions": [dict(x) for x in exec_rows],
+            "events": events,
+        }
 
     def list_audit_logs(self, owner_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 500))
@@ -876,6 +1244,7 @@ class Database:
         """Resolve authoritative owner_id for a run_id, job_id, task_id, or persisted event stream."""
         with self.connection() as conn:
             for query in (
+                "SELECT owner_id FROM task_runs WHERE run_id = ? LIMIT 1",
                 "SELECT owner_id FROM jobs WHERE job_id = ? LIMIT 1",
                 "SELECT owner_id FROM agency_runs WHERE run_id = ? LIMIT 1",
                 "SELECT owner_id FROM tasks WHERE task_id = ? LIMIT 1",
@@ -898,6 +1267,121 @@ class Database:
                 """,
                 (key, json.dumps(value, ensure_ascii=False, default=str), time.time()),
             )
+
+    def record_evaluation(
+        self,
+        *,
+        eval_id: str,
+        owner_id: str,
+        evaluator_name: str,
+        evaluator_kind: str,
+        execution_status: str,
+        quality_verdict: str,
+        critical_failures: list[str],
+        ai_quality: dict[str, Any],
+        agent_quality: dict[str, Any],
+        advisory: list[dict[str, Any]] | None = None,
+        versions: dict[str, Any] | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        trace_id: str | None = None,
+        created_at: float | None = None,
+    ) -> dict[str, Any]:
+        ts = created_at if created_at is not None else time.time()
+        with self.write_transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO evaluation_records (
+                    eval_id, owner_id, task_id, run_id, trace_id,
+                    evaluator_name, evaluator_kind, execution_status, quality_verdict,
+                    critical_failures_json, ai_quality_json, agent_quality_json,
+                    advisory_json, versions_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eval_id,
+                    owner_id,
+                    task_id,
+                    run_id,
+                    trace_id,
+                    evaluator_name,
+                    evaluator_kind,
+                    execution_status,
+                    quality_verdict,
+                    json.dumps(critical_failures, ensure_ascii=False, default=str),
+                    json.dumps(ai_quality, ensure_ascii=False, default=str),
+                    json.dumps(agent_quality, ensure_ascii=False, default=str),
+                    json.dumps(advisory or [], ensure_ascii=False, default=str),
+                    json.dumps(versions or {}, ensure_ascii=False, default=str),
+                    ts,
+                ),
+            )
+        return {
+            "eval_id": eval_id,
+            "owner_id": owner_id,
+            "task_id": task_id,
+            "run_id": run_id,
+            "trace_id": trace_id,
+            "evaluator_name": evaluator_name,
+            "evaluator_kind": evaluator_kind,
+            "execution_status": execution_status,
+            "quality_verdict": quality_verdict,
+            "critical_failures": list(critical_failures),
+            "ai_quality": dict(ai_quality),
+            "agent_quality": dict(agent_quality),
+            "advisory": list(advisory or []),
+            "versions": dict(versions or {}),
+            "created_at": ts,
+        }
+
+    def list_evaluations(
+        self,
+        owner_id: str,
+        *,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        trace_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(limit, 200))
+        clauses = ["owner_id = ?"]
+        params: list[Any] = [owner_id]
+        if task_id:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if run_id:
+            clauses.append("run_id = ?")
+            params.append(run_id)
+        if trace_id:
+            clauses.append("trace_id = ?")
+            params.append(trace_id)
+        params.append(limit)
+        where_sql = " AND ".join(clauses)
+        with self.connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM evaluation_records WHERE {where_sql} ORDER BY created_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "eval_id": r["eval_id"],
+                "owner_id": r["owner_id"],
+                "task_id": r["task_id"],
+                "run_id": r["run_id"],
+                "trace_id": r["trace_id"],
+                "evaluator_name": r["evaluator_name"],
+                "evaluator_kind": r["evaluator_kind"],
+                "execution_status": r["execution_status"],
+                "quality_verdict": r["quality_verdict"],
+                "critical_failures": json.loads(r["critical_failures_json"] or "[]"),
+                "ai_quality": json.loads(r["ai_quality_json"] or "{}"),
+                "agent_quality": json.loads(r["agent_quality_json"] or "{}"),
+                "advisory": json.loads(r["advisory_json"] or "[]"),
+                "versions": json.loads(r["versions_json"] or "{}"),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
 
     def backup_to(self, destination: Path | str) -> Path:
         dest = Path(destination).resolve()

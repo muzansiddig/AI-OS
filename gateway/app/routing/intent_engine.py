@@ -205,6 +205,18 @@ _DESTRUCTIVE_PATTERNS = _compile_en_words(
 )
 
 # 5. Domain-specific actionable patterns
+_WEB_RESEARCH_PATTERNS = _compile_en_words(
+    r"\b(?:search\s+(?:the\s+)?web|web\s+search|from\s+reliable\s+sources?|with\s+links|with\s+sources|cite\s+sources|reliable\s+web\s+sources?)\b",
+) + _compile_ar_stems(
+    "مصادر موثوقه",
+    "من مصادر موثوقه",
+    "مع الروابط",
+    "من مواقع موثوقه",
+    "ابحث في الويب",
+    "ابحث علي الويب",
+    "قارن النتائج",
+)
+
 _BROWSER_PATTERNS = _compile_en_words(
     r"\b(?:open|visit|navigate\s+to|browse|scrape|crawl|fetch|check|search\s+online|go\s+to)\s+(?:https?://|\S+\.(?:com|org|net|io|dev|ai|gov|edu)|website|web\s*page|browser|google|github|youtube|linkedin|wikipedia)\b",
     r"https?://\S+",
@@ -680,6 +692,7 @@ class IntentEngine:
 
         # Score actionable domains
         non_negated_text = " ".join(non_negated_clauses)
+        web_research_hits = _match_patterns(text, _WEB_RESEARCH_PATTERNS)
         domain_hits: dict[IntentCategory, list[str]] = {
             IntentCategory.MULTI_AGENT_WORKFLOW: _match_patterns(text, _MULTI_AGENT_PATTERNS),
             IntentCategory.BROWSER_AUTOMATION: _match_patterns(text, _BROWSER_PATTERNS),
@@ -688,6 +701,17 @@ class IntentEngine:
             IntentCategory.FILE_OPERATIONS: _match_patterns(non_negated_text, _FILE_OPS_PATTERNS),
             IntentCategory.RESEARCH: _match_patterns(text, _RESEARCH_PATTERNS),
         }
+        if web_research_hits:
+            domain_hits[IntentCategory.BROWSER_AUTOMATION].extend(web_research_hits)
+            # Pure web-source research (with reliable sources / links) routes directly to browser_use
+            # unless other domains (coding/files/data) or explicit multi-step connectors are present.
+            other_domains = [
+                d
+                for d, hits in domain_hits.items()
+                if hits and d not in {IntentCategory.BROWSER_AUTOMATION, IntentCategory.RESEARCH}
+            ]
+            if not other_domains and not _match_patterns(text, _MULTI_STEP_CONNECTORS):
+                domain_hits[IntentCategory.RESEARCH] = []
 
         if destructive_hits:
             security_flags.append("destructive_action")

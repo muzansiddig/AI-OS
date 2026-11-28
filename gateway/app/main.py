@@ -39,18 +39,29 @@ from app.desktop.controller import (
     SensitiveActionDecisionRequest,
     desktop_controller,
 )
-from app.core.logger import logger, request_id_var
+from app.core.logger import logger, request_id_var, trace_id_var
 from app.intelligence.capability_registry import capability_registry
 from app.memory.semantic_memory import semantic_memory
 from app.memory.session import OwnershipError, memory_manager
 from app.observability.circuit_breaker import circuit_breakers
 from app.observability.event_bus import execution_event_bus
-from app.observability.metrics import metrics, new_trace_id
+from app.observability.metrics import (
+    format_traceparent,
+    metrics,
+    new_span_id,
+    new_trace_id,
+    parse_traceparent,
+)
 from app.orchestration.job_queue import job_queue
 from app.orchestration.model_scheduler import model_scheduler
 from app.orchestration.orchestrator import orchestrator
 from app.orchestration.tool_executor import LocalToolExecutor
 from app.orchestration.tool_registry import tool_registry
+from app.orchestration.workflow_manager import (
+    WorkflowApprovalDecision,
+    WorkflowPlanRequest,
+    workflow_manager,
+)
 from app.schemas.errors import ErrorResponse, sanitize_error_message
 from app.schemas.request import (
     AgencyRunRequest,
@@ -64,7 +75,11 @@ from app.schemas.request import (
 from app.schemas.response import ChatResponse
 from app.schemas.self_improvement import SelfImprovementReport, SelfImprovementRequest
 from app.security.auth import DEFAULT_SCOPES, Principal, auth_manager, require_principal
-from app.security.sandbox import detect_sandbox_status
+from app.security.sandbox import (
+    detect_process_privilege_posture,
+    detect_sandbox_status,
+    process_tracker,
+)
 from app.security.url_validator import URLSecurityError
 from app.security.workspace_jail import WorkspaceJail, WorkspaceViolation, normalize_owner_id
 from app.services.client import client
@@ -139,7 +154,8 @@ def _background_job_executor(job: dict) -> dict:
             prompt=job["prompt"],
             session_id=job.get("session_id"),
             request_context=ctx_data,
-            request_id=job.get("trace_id"),
+            request_id=f"jobreq_{uuid.uuid4().hex[:10]}",
+            trace_id=job.get("trace_id"),
             use_persistent_memory=use_pmem,
             job_id=job.get("job_id"),
         )
@@ -291,14 +307,29 @@ if STATIC_DIR.is_dir():
 
 @app.middleware("http")
 async def request_context_middleware(request: Request, call_next):
-    req_id = request.headers.get("x-request-id") or f"req_{uuid.uuid4().hex[:12]}"
-    trace_id = request.headers.get("x-trace-id") or new_trace_id()
-    token = request_id_var.set(req_id)
+    req_id = (request.headers.get("x-request-id") or "").strip() or f"req_{uuid.uuid4().hex[:12]}"
+    parsed_tp = parse_traceparent(request.headers.get("traceparent"))
+    if parsed_tp is not None:
+        trace_id, parent_span_id = parsed_tp
+    else:
+        trace_id = (request.headers.get("x-trace-id") or "").strip() or new_trace_id()
+        parent_span_id = None
+    http_span_id = new_span_id()
+    resp_traceparent = format_traceparent(trace_id, http_span_id)
+
+    request.state.request_id = req_id
+    request.state.trace_id = trace_id
+    request.state.parent_span_id = parent_span_id
+    request.state.span_id = http_span_id
+
+    req_token = request_id_var.set(req_id)
+    tr_token = trace_id_var.set(trace_id)
     start = time.monotonic()
 
     content_length = request.headers.get("content-length")
     if content_length and content_length.isdigit() and int(content_length) > settings.max_request_body_bytes:
-        request_id_var.reset(token)
+        trace_id_var.reset(tr_token)
+        request_id_var.reset(req_token)
         err = ErrorResponse(
             error="payload_too_large",
             message=f"Request body exceeds limit of {settings.max_request_body_bytes} bytes.",
@@ -309,7 +340,11 @@ async def request_context_middleware(request: Request, call_next):
         return JSONResponse(
             status_code=413,
             content=err.model_dump(),
-            headers={"X-Request-ID": req_id, "X-Trace-ID": trace_id},
+            headers={
+                "X-Request-ID": req_id,
+                "X-Trace-ID": trace_id,
+                "traceparent": resp_traceparent,
+            },
         )
 
     try:
@@ -317,12 +352,12 @@ async def request_context_middleware(request: Request, call_next):
         duration_ms = round((time.monotonic() - start) * 1000.0, 2)
         response.headers["X-Request-ID"] = req_id
         response.headers["X-Trace-ID"] = trace_id
+        response.headers["traceparent"] = resp_traceparent
         metrics.record_http(request.method, request.url.path, response.status_code, duration_ms)
         logger.info(
             "http_request",
             extra={
                 "fields": {
-                    "trace_id": trace_id,
                     "method": request.method,
                     "path": request.url.path,
                     "status": response.status_code,
@@ -332,7 +367,8 @@ async def request_context_middleware(request: Request, call_next):
         )
         return response
     finally:
-        request_id_var.reset(token)
+        trace_id_var.reset(tr_token)
+        request_id_var.reset(req_token)
 
 
 # --- Exception Handlers (Zero Traceback Leakage) ---
@@ -445,6 +481,8 @@ async def readiness():
             "os_sandbox_enforced": sandbox.os_sandbox_enforced,
             "unrestricted_execution_enabled": sandbox.unrestricted_execution_enabled,
             "backend": sandbox.backend,
+            "privilege_posture": detect_process_privilege_posture(),
+            "active_child_pids": process_tracker.active_pids(),
         },
     }
     return JSONResponse(status_code=200 if db_ok else 503, content=payload)
@@ -736,15 +774,20 @@ def browse_workspace(
 @app.post("/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
+    http_request: Request,
     principal: Principal = Depends(require_principal("chat")),
 ):
     await asyncio.to_thread(_check_kill_switch)
+    tr_id = getattr(http_request.state, "trace_id", None) or trace_id_var.get()
+    parent_span_id = getattr(http_request.state, "span_id", None)
     return await orchestrator.execute_async(
         principal=principal,
         prompt=request.prompt,
         session_id=request.session_id,
         request_context=request.context,
         request_id=request_id_var.get(),
+        trace_id=None if tr_id == "-" else tr_id,
+        parent_span_id=parent_span_id,
         use_persistent_memory=request.use_persistent_memory,
     )
 
@@ -759,13 +802,14 @@ def chat_async(
     ctx_payload = dict(request.context or {})
     if request.use_persistent_memory:
         ctx_payload["use_persistent_memory"] = True
+    cur_trace = trace_id_var.get()
     return job_queue.enqueue(
         owner_id=principal.owner_id,
         prompt=request.prompt,
         session_id=request.session_id,
         context=ctx_payload,
         max_attempts=request.max_attempts,
-        trace_id=request_id_var.get(),
+        trace_id=None if cur_trace == "-" else cur_trace,
         idempotency_key=request.idempotency_key,
         scopes=principal.scopes,
         idempotent=request.idempotent,
@@ -782,13 +826,14 @@ def submit_job(
     ctx_payload = dict(request.context or {})
     if request.use_persistent_memory:
         ctx_payload["use_persistent_memory"] = True
+    cur_trace = trace_id_var.get()
     return job_queue.enqueue(
         owner_id=principal.owner_id,
         prompt=request.prompt,
         session_id=request.session_id,
         context=ctx_payload,
         max_attempts=request.max_attempts,
-        trace_id=request_id_var.get(),
+        trace_id=None if cur_trace == "-" else cur_trace,
         idempotency_key=request.idempotency_key,
         scopes=principal.scopes,
         idempotent=request.idempotent,
@@ -989,12 +1034,14 @@ def execute_local_tool(
     principal: Principal = Depends(require_principal("chat")),
 ):
     _check_kill_switch()
+    cur_trace = trace_id_var.get()
     outcome = agency_manager.tool_executor.execute(
         tool_name=tool_name,
         arguments=body.arguments,
         principal=principal,
         session_id=body.session_id,
         request_id=request_id_var.get(),
+        trace_id=None if cur_trace == "-" else cur_trace,
         agent_id="api_caller",
     )
     if not outcome.success:
@@ -1071,15 +1118,20 @@ def get_task(
 async def approve_task(
     task_id: str,
     body: ApprovalDecisionRequest,
+    http_request: Request,
     principal: Principal = Depends(require_principal("approvals")),
 ):
     await asyncio.to_thread(_check_kill_switch)
+    tr_id = getattr(http_request.state, "trace_id", None) or trace_id_var.get()
+    parent_span_id = getattr(http_request.state, "span_id", None)
     try:
         return await orchestrator.decide_approval_async(
             principal=principal,
             task_id=task_id,
             decision=body.decision,
             request_id=request_id_var.get(),
+            trace_id=None if tr_id == "-" else tr_id,
+            parent_span_id=parent_span_id,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -1098,12 +1150,150 @@ def cancel_task(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@app.get("/executions")
-def list_executions(
+@app.get("/tasks/{task_id}/runs")
+def list_runs_for_task(
+    task_id: str,
     limit: int = 50,
     principal: Principal = Depends(require_principal("tasks")),
 ):
-    return {"executions": db.list_agent_executions(principal.owner_id, limit=limit)}
+    task = orchestrator.get_task(principal.owner_id, task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail=f"Task '{task_id}' not found.")
+    return {"task_id": task_id, "runs": db.list_task_runs(principal.owner_id, task_id=task_id, limit=limit)}
+
+
+@app.get("/runs/{run_id}")
+def get_task_run(
+    run_id: str,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    try:
+        run = db.get_task_run(principal.owner_id, run_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found.")
+    trace = db.get_trace(principal.owner_id, run["trace_id"])
+    return {
+        "run": run,
+        "trace": trace,
+    }
+
+
+@app.get("/traces/{trace_id}")
+def get_trace_detail(
+    trace_id: str,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    try:
+        trace = db.get_trace(principal.owner_id, trace_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if trace is None:
+        raise HTTPException(status_code=404, detail=f"Trace '{trace_id}' not found.")
+    return trace
+
+
+@app.post("/workflows/preview")
+def preview_workflow(
+    request: WorkflowPlanRequest,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    """Validate a multi-step DAG workflow and show required permissions & sensitive operations before running."""
+    try:
+        return workflow_manager.preview_workflow(principal=principal, request=request)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/workflows/run")
+def run_workflow(
+    request: WorkflowPlanRequest,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    """Run an approval-gated multi-step workflow using TaskPlanner DAG validation and EventBus tracing."""
+    _check_kill_switch()
+    cur_trace = trace_id_var.get()
+    try:
+        return workflow_manager.start_workflow(
+            principal=principal,
+            request=request,
+            request_id=request_id_var.get(),
+            trace_id=None if cur_trace == "-" else cur_trace,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/workflows/{task_id}/approvals/{approval_id}")
+def decide_workflow_approval(
+    task_id: str,
+    approval_id: str,
+    body: WorkflowApprovalDecision,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    """Approve or reject an expiring, action-bound workflow approval."""
+    _check_kill_switch()
+    try:
+        return workflow_manager.decide_workflow_approval(
+            principal=principal,
+            task_id=task_id,
+            approval_id=approval_id,
+            decision=body.decision,
+            request_id=request_id_var.get(),
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/workflows/{task_id}/timeline")
+def get_workflow_timeline(
+    task_id: str,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    """Return grounded workflow timeline, step results, sources, files, approvals, and spans."""
+    tl = workflow_manager.get_workflow_timeline(principal.owner_id, task_id)
+    if tl is None:
+        raise HTTPException(status_code=404, detail=f"Workflow task '{task_id}' not found.")
+    return tl
+
+
+@app.get("/evaluations")
+def list_evaluations(
+    task_id: str | None = None,
+    run_id: str | None = None,
+    trace_id: str | None = None,
+    limit: int = 50,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    """Return owner-scoped AI & Agent quality evaluation records linked to task_id/run_id/trace_id."""
+    return {
+        "evaluations": db.list_evaluations(
+            principal.owner_id,
+            task_id=task_id,
+            run_id=run_id,
+            trace_id=trace_id,
+            limit=limit,
+        )
+    }
+
+
+@app.get("/executions")
+def list_executions(
+    limit: int = 50,
+    run_id: str | None = None,
+    trace_id: str | None = None,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    return {
+        "executions": db.list_agent_executions(
+            principal.owner_id, limit=limit, run_id=run_id, trace_id=trace_id
+        )
+    }
 
 
 # --- Protected Session, User, Project, Preference & Semantic Memory ---

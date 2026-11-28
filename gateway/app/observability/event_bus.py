@@ -11,6 +11,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
+from app.core.logger import task_id_var, trace_id_var
 from app.storage.database import Database, db as default_db
 
 TERMINAL_EVENT_TYPES = frozenset(
@@ -18,6 +19,7 @@ TERMINAL_EVENT_TYPES = frozenset(
         "run_completed",
         "run_failed",
         "run_cancelled",
+        "run_waiting_approval",
         "job_completed",
         "job_failed",
         "job_dead_lettered",
@@ -54,12 +56,18 @@ class ExecutionEvent:
     payload: dict[str, Any] = field(default_factory=dict)
     seq: int | None = None
     stream_type: str = "run"
+    task_id: str | None = None
+    trace_id: str | None = None
+    step_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "seq": self.seq,
             "event_id": self.event_id,
+            "task_id": self.task_id,
             "run_id": self.run_id,
+            "trace_id": self.trace_id,
+            "step_id": self.step_id,
             "stream_type": self.stream_type,
             "owner_id": self.owner_id,
             "stage": self.stage,
@@ -112,16 +120,32 @@ class ExecutionEventBus:
         stream_type: str = "run",
         task_id: str | None = None,
         trace_id: str | None = None,
+        step_id: str | None = None,
         span_id: str | None = None,
         session_id: str | None = None,
     ) -> ExecutionEvent:
         ts = round(time.time(), 3)
         ev_id = f"ev_{uuid.uuid4().hex[:12]}"
         clean_payload = dict(payload or {})
-        if task_id is not None:
-            clean_payload.setdefault("task_id", task_id)
-        if trace_id is not None:
-            clean_payload.setdefault("trace_id", trace_id)
+        eff_task_id = (
+            task_id
+            or (str(clean_payload["task_id"]) if clean_payload.get("task_id") else None)
+            or task_id_var.get()
+        )
+        ctx_trace = trace_id_var.get()
+        eff_trace_id = (
+            trace_id
+            or (str(clean_payload["trace_id"]) if clean_payload.get("trace_id") else None)
+            or (ctx_trace if ctx_trace and ctx_trace != "-" else None)
+        )
+        eff_step_id = (
+            step_id
+            or (str(clean_payload["step_id"]) if clean_payload.get("step_id") else None)
+        )
+        if eff_task_id is not None:
+            clean_payload.setdefault("task_id", eff_task_id)
+        if eff_trace_id is not None:
+            clean_payload.setdefault("trace_id", eff_trace_id)
         if span_id is not None:
             clean_payload.setdefault("span_id", span_id)
         if session_id is not None:
@@ -134,8 +158,9 @@ class ExecutionEventBus:
                     """
                     INSERT INTO execution_events (
                         event_id, stream_id, stream_type, owner_id, stage,
-                        event_type, status, agent_id, payload_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        event_type, status, agent_id, task_id, run_id, trace_id, step_id,
+                        payload_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ev_id,
@@ -146,6 +171,10 @@ class ExecutionEventBus:
                         event_type,
                         status,
                         agent_id,
+                        eff_task_id,
+                        run_id,
+                        eff_trace_id,
+                        eff_step_id,
                         json.dumps(clean_payload, ensure_ascii=False, default=str),
                         ts,
                     ),
@@ -168,6 +197,9 @@ class ExecutionEventBus:
                 payload=clean_payload,
                 seq=seq,
                 stream_type=stream_type,
+                task_id=eff_task_id,
+                trace_id=eff_trace_id,
+                step_id=eff_step_id,
             )
             if run_id not in self._history:
                 if len(self._run_order) >= self._max_runs:
@@ -240,7 +272,8 @@ class ExecutionEventBus:
                 rows = conn.execute(
                     """
                     SELECT seq, event_id, stream_id, stream_type, owner_id, stage,
-                           event_type, status, agent_id, payload_json, created_at
+                           event_type, status, agent_id, task_id, run_id, trace_id, step_id,
+                           payload_json, created_at
                     FROM execution_events
                     WHERE stream_id = ? AND seq > ?
                     ORDER BY seq ASC
@@ -252,13 +285,16 @@ class ExecutionEventBus:
                 ExecutionEvent(
                     seq=int(r["seq"]),
                     event_id=str(r["event_id"]),
-                    run_id=str(r["stream_id"]),
+                    run_id=str(r["run_id"] or r["stream_id"]),
                     stream_type=str(r["stream_type"]),
                     owner_id=str(r["owner_id"]),
                     stage=str(r["stage"]),
                     event_type=str(r["event_type"]),
                     status=str(r["status"]),
                     agent_id=r["agent_id"],
+                    task_id=r["task_id"],
+                    trace_id=r["trace_id"],
+                    step_id=r["step_id"],
                     payload=json.loads(r["payload_json"] or "{}"),
                     timestamp=float(r["created_at"]),
                 ).to_dict()

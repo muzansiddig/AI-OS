@@ -105,6 +105,30 @@ class GatewaySettings:
             "AI_OS_ALLOW_UNRESTRICTED_EXECUTION", default=False
         )
 
+        # Scoped network allowlist & resource bounds (internal hosts denied by default)
+        self.allowed_network_domains: frozenset[str] = frozenset(
+            d.strip().lower()
+            for d in os.getenv("AI_OS_ALLOWED_NETWORK_DOMAINS", "").split(",")
+            if d.strip()
+        )
+        self.allowed_network_endpoints: frozenset[str] = frozenset(
+            e.strip()
+            for e in os.getenv("AI_OS_ALLOWED_NETWORK_ENDPOINTS", "").split(",")
+            if e.strip()
+        )
+        self.allow_internal_hosts: frozenset[str] = frozenset(
+            h.strip().lower()
+            for h in os.getenv("AI_OS_ALLOW_INTERNAL_HOSTS", "").split(",")
+            if h.strip()
+        )
+        self.network_max_requests: int = _env_int("AI_OS_NETWORK_MAX_REQUESTS", 10, minimum=1, maximum=50)
+        self.network_max_redirects: int = _env_int("AI_OS_NETWORK_MAX_REDIRECTS", 3, minimum=0, maximum=5)
+        self.network_max_response_bytes: int = _env_int(
+            "AI_OS_NETWORK_MAX_BYTES", 131_072, minimum=1024, maximum=1_048_576
+        )
+        self.network_timeout_seconds: float = _env_float("AI_OS_NETWORK_TIMEOUT_SECONDS", 8.0, minimum=0.5)
+        self.network_max_retries: int = _env_int("AI_OS_NETWORK_MAX_RETRIES", 1, minimum=0, maximum=3)
+
         # Internal runtime data directory kept strictly OUTSIDE user workspace/ (P0.2)
         # On Vercel serverless functions, /var/task is read-only so default to /tmp/ai_os_runtime
         default_runtime_dir = (

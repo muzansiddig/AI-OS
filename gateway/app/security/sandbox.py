@@ -13,10 +13,13 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import settings
+from app.memory.sanitizer import sanitize_memory_text
 from app.security.workspace_jail import WorkspaceJail, WorkspaceViolation, is_protected_relative_path
 
 MAX_OUTPUT_CHARS = 20_000
@@ -68,11 +71,12 @@ class SubprocessResult:
     stderr: str
     output: str
     timed_out: bool = False
+    cancelled: bool = False
     resource_limits_applied: bool = False
 
     @property
     def passed(self) -> bool:
-        return self.returncode == 0 and not self.timed_out
+        return self.returncode == 0 and not self.timed_out and not self.cancelled
 
 
 def _attach_windows_job_limits(pid: int, *, max_memory_mb: int = 512, max_processes: int = 16) -> int | None:
@@ -164,6 +168,68 @@ def _close_windows_job(hjob: int | None) -> None:
 
 class CommandPolicyError(PermissionError):
     """Raised when a command violates the allowlisted execution policy."""
+
+
+class ProcessTracker:
+    """Tracks active child processes spawned by AI-OS so timeouts/cancellations leave zero orphan daemons."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active: dict[int, subprocess.Popen[str]] = {}
+
+    def register(self, proc: subprocess.Popen[str]) -> None:
+        with self._lock:
+            self._active[int(proc.pid)] = proc
+
+    def unregister(self, pid: int) -> None:
+        with self._lock:
+            self._active.pop(int(pid), None)
+
+    def active_pids(self) -> list[int]:
+        with self._lock:
+            return sorted(self._active.keys())
+
+    def terminate_all(self) -> int:
+        with self._lock:
+            procs = list(self._active.values())
+        killed = 0
+        for p in procs:
+            try:
+                if p.poll() is None:
+                    p.kill()
+                    killed += 1
+            except Exception:
+                pass
+        return killed
+
+
+process_tracker = ProcessTracker()
+
+
+def detect_process_privilege_posture() -> dict[str, object]:
+    """Honestly detect whether the Gateway process runs as a limited user vs elevated admin/root."""
+    elevated = False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            elevated = bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+        except Exception:
+            elevated = False
+    else:
+        try:
+            elevated = os.geteuid() == 0  # type: ignore[attr-defined]
+        except AttributeError:
+            elevated = False
+    return {
+        "elevated_admin_or_root": elevated,
+        "recommended_posture": "limited_user_process",
+        "warning": (
+            "Process is running with elevated admin/root privileges; run AI-OS under a limited user account."
+            if elevated
+            else None
+        ),
+    }
 
 
 def detect_sandbox_status() -> SandboxStatus:
@@ -298,8 +364,9 @@ def run_allowlisted_subprocess(
     *,
     allow_internal_git: bool = False,
     max_memory_mb: int = 512,
+    cancel_event: threading.Event | None = None,
 ) -> SubprocessResult:
-    """Execute a validated subprocess with shell=False, scrubbed env, timeout, output cap, and Windows JobObject resource cap."""
+    """Execute a validated subprocess with shell=False, scrubbed env, timeout, cooperative cancel, output redaction, and Windows JobObject cap."""
     resolved_cwd = Path(cwd).resolve()
     if allow_internal_git:
         if not command or command[0] != "git":
@@ -309,6 +376,18 @@ def run_allowlisted_subprocess(
         exec_cmd = validate_allowlisted_test_command(command, resolved_cwd)
 
     display = subprocess.list2cmdline(exec_cmd)
+    if cancel_event is not None and cancel_event.is_set():
+        return SubprocessResult(
+            command=display,
+            returncode=130,
+            stdout="",
+            stderr="Cancelled before execution.",
+            output="Cancelled before execution.",
+            timed_out=False,
+            cancelled=True,
+            resource_limits_applied=False,
+        )
+
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     hjob: int | None = None
 
@@ -323,35 +402,52 @@ def run_allowlisted_subprocess(
         env=scrubbed_environment(resolved_cwd, extra=extra_env),
         creationflags=creationflags,
     )
+    process_tracker.register(proc)
     hjob = _attach_windows_job_limits(proc.pid, max_memory_mb=max_memory_mb)
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    timed_out = False
+    cancelled = False
     try:
-        out_raw, err_raw = proc.communicate(timeout=timeout)
-        stdout = (out_raw or "")[-MAX_OUTPUT_CHARS:]
-        stderr = (err_raw or "")[-MAX_OUTPUT_CHARS:]
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                proc.kill()
+                break
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                timed_out = True
+                proc.kill()
+                break
+            slice_wait = min(0.05, rem) if cancel_event is not None else rem
+            try:
+                out_raw, err_raw = proc.communicate(timeout=slice_wait)
+                break
+            except subprocess.TimeoutExpired:
+                if cancel_event is None:
+                    timed_out = True
+                    proc.kill()
+                    break
+                continue
+        else:
+            out_raw, err_raw = "", ""
+
+        if timed_out or cancelled:
+            out_raw, err_raw = proc.communicate()
+
+        stdout, _ = sanitize_memory_text((out_raw or "")[-MAX_OUTPUT_CHARS:])
+        stderr, _ = sanitize_memory_text((err_raw or "")[-MAX_OUTPUT_CHARS:])
         combined = (stdout + ("\n" if stdout and stderr else "") + stderr)[-MAX_OUTPUT_CHARS:]
+        rc = 130 if cancelled else (124 if timed_out else int(proc.returncode or 0))
         return SubprocessResult(
             command=display,
-            returncode=proc.returncode,
+            returncode=rc,
             stdout=stdout,
             stderr=stderr,
             output=combined,
-            timed_out=False,
-            resource_limits_applied=(hjob is not None),
-        )
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        out_raw, err_raw = proc.communicate()
-        stdout = (out_raw or "")[-MAX_OUTPUT_CHARS:]
-        stderr = (err_raw or "")[-MAX_OUTPUT_CHARS:]
-        combined = (stdout + stderr)[-MAX_OUTPUT_CHARS:]
-        return SubprocessResult(
-            command=display,
-            returncode=124,
-            stdout=stdout,
-            stderr=stderr,
-            output=combined,
-            timed_out=True,
+            timed_out=timed_out,
+            cancelled=cancelled,
             resource_limits_applied=(hjob is not None),
         )
     finally:
+        process_tracker.unregister(proc.pid)
         _close_windows_job(hjob)

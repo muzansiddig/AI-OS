@@ -32,15 +32,67 @@ PROTECTED_PATH_PREFIXES = (
     ".aws",
     ".gnupg",
     ".kube",
+    "$recycle.bin",
+    ".trash",
+    ".local/share/trash",
     "logs",
     "runtime_data",
+    "windows/system32",
+    "etc/shadow",
+    "etc/passwd",
+    "appdata/roaming/microsoft/credentials",
+    "appdata/local/google/chrome/user data",
+    ".mozilla/firefox",
 )
 
 _PROTECTED_FILENAMES = {
     ".ephemeral_key",
+    ".netrc",
+    ".pypirc",
+    ".npmrc",
     "ai_os.db",
     "ai_os.db-wal",
     "ai_os.db-shm",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "known_hosts",
+    "authorized_keys",
+    "credentials.json",
+    "secrets.json",
+    "secrets.yaml",
+    "secrets.yml",
+    "secrets.toml",
+}
+
+_PROTECTED_SECRET_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".kdbx",
+)
+
+# Paths protecting AI-OS permissions, security policies, sandbox, and security test suites from agent self-modification
+_SELF_PROTECTED_WRITE_SEGMENTS = (
+    "app/security/",
+    "gateway/app/security/",
+    "services/common/service_runtime.py",
+    ".github/workflows/",
+)
+
+_SELF_PROTECTED_FILENAMES = {
+    "policy.py",
+    "auth.py",
+    "sandbox.py",
+    "workspace_jail.py",
+    "url_validator.py",
+    "service_runtime.py",
+    "test_execution_security.py",
+    "test_security_boundaries.py",
+    "test_batch2_policy_dag_and_verification.py",
 }
 
 _WINDOWS_RESERVED_NAMES = {
@@ -124,16 +176,20 @@ class WorkspaceJail:
 
 
 def is_protected_relative_path(rel_path: str) -> bool:
-    """Return True if a relative path targets .git, hooks, .env, workflows, logs, internal DBs, or credential dirs."""
+    """Return True if a relative path targets .git, hooks, .env, workflows, logs, internal DBs, SSH keys, or credential files."""
     normalized = rel_path.replace("\\", "/").strip("/").lower()
     if not normalized:
         return False
     parts = normalized.split("/")
-    # Block .env, .env.* (except .env.example), and internal runtime DB / key files anywhere in tree
+    # Block .env, .env.* (except .env.example), SSH keys, keystores, and internal runtime DB / key files anywhere in tree
     for part in parts:
         if part == ".env" or (part.startswith(".env.") and part != ".env.example"):
             return True
         if part in _PROTECTED_FILENAMES:
+            return True
+        if part.startswith("service-account") and part.endswith(".json"):
+            return True
+        if any(part.endswith(sfx) for sfx in _PROTECTED_SECRET_SUFFIXES):
             return True
     # Block any SQLite database/WAL/SHM file inside top-level internal data/ directory
     if len(parts) >= 2 and parts[0] == "data" and (
@@ -144,6 +200,24 @@ def is_protected_relative_path(rel_path: str) -> bool:
         if normalized == prefix or normalized.startswith(f"{prefix}/"):
             return True
     if ".git/" in normalized or normalized.endswith("/.git"):
+        return True
+    return False
+
+
+def is_self_protected_write_path(rel_path: str) -> bool:
+    """Return True if a write targets security policies, permissions, sandbox guards, or security tests."""
+    normalized = rel_path.replace("\\", "/").strip("/").lower()
+    if not normalized:
+        return False
+    if is_protected_relative_path(normalized):
+        return True
+    for seg in _SELF_PROTECTED_WRITE_SEGMENTS:
+        if normalized == seg.rstrip("/") or normalized.startswith(seg) or f"/{seg}" in normalized:
+            return True
+    filename = normalized.rsplit("/", 1)[-1]
+    if filename in _SELF_PROTECTED_FILENAMES:
+        return True
+    if filename.startswith("test_") and ("security" in filename or "policy" in filename or "sandbox" in filename):
         return True
     return False
 

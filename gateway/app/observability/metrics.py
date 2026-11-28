@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import threading
 import time
 import uuid
@@ -15,6 +17,11 @@ except Exception:
 
 SpanExporterFn = Callable[[dict[str, Any]], None]
 
+_TRACEPARENT_RE = re.compile(
+    r"^\s*([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})\s*$"
+)
+_HEX_RE = re.compile(r"^[0-9a-f]+$")
+
 
 def new_trace_id() -> str:
     return f"tr_{uuid.uuid4().hex[:16]}"
@@ -22,6 +29,43 @@ def new_trace_id() -> str:
 
 def new_span_id() -> str:
     return f"sp_{uuid.uuid4().hex[:12]}"
+
+
+def new_run_id() -> str:
+    return f"run_{uuid.uuid4().hex[:14]}"
+
+
+def parse_traceparent(header_value: str | None) -> tuple[str, str] | None:
+    """Parse a W3C traceparent header and return (trace_id, parent_span_id) or None if invalid."""
+    if not header_value or not isinstance(header_value, str):
+        return None
+    match = _TRACEPARENT_RE.match(header_value.lower())
+    if not match:
+        return None
+    version, trace_hex, parent_hex, _flags = match.groups()
+    if version == "ff":
+        return None
+    if trace_hex == "0" * 32 or parent_hex == "0" * 16:
+        return None
+    return trace_hex, parent_hex
+
+
+def _to_w3c_hex(raw: str, length: int) -> str:
+    cleaned = (raw or "").strip().lower()
+    if len(cleaned) == length and _HEX_RE.match(cleaned) and set(cleaned) != {"0"}:
+        return cleaned
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:length]
+    if set(digest) == {"0"}:
+        return "0" * (length - 1) + "1"
+    return digest
+
+
+def format_traceparent(trace_id: str, span_id: str, *, sampled: bool = True) -> str:
+    """Format a valid W3C traceparent header (00-<32hex>-<16hex>-<flags>) from internal or hex IDs."""
+    trace_hex = _to_w3c_hex(trace_id, 32)
+    span_hex = _to_w3c_hex(span_id, 16)
+    flags = "01" if sampled else "00"
+    return f"00-{trace_hex}-{span_hex}-{flags}"
 
 
 class MetricsRegistry:
@@ -70,16 +114,33 @@ class MetricsRegistry:
         span_id: str,
         duration_ms: float,
         status: str = "ok",
+        parent_span_id: str | None = None,
+        task_id: str | None = None,
+        run_id: str | None = None,
+        step_id: str | None = None,
+        error: str | None = None,
         attributes: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        attrs = dict(attributes or {})
+        if task_id is not None and "task_id" not in attrs:
+            attrs["task_id"] = task_id
+        if run_id is not None and "run_id" not in attrs:
+            attrs["run_id"] = run_id
+        if step_id is not None and "step_id" not in attrs:
+            attrs["step_id"] = step_id
         span = {
             "name": name,
             "trace_id": trace_id,
             "span_id": span_id,
+            "parent_span_id": parent_span_id,
+            "task_id": task_id,
+            "run_id": run_id,
+            "step_id": step_id,
             "duration_ms": round(float(duration_ms), 2),
             "status": status,
+            "error": error,
             "timestamp": round(time.time(), 3),
-            "attributes": dict(attributes or {}),
+            "attributes": attrs,
         }
         with self._lock:
             self._spans_recorded += 1

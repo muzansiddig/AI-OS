@@ -135,7 +135,7 @@ def test_v8_migration_on_temporary_copy_creates_desktop_tables_cleanly(tmp_path:
     assert pre_ver == 7
 
     db = Database(temp_db_path)
-    assert db.schema_version() == SCHEMA_VERSION == 8
+    assert db.schema_version() == SCHEMA_VERSION == 10
 
     with sqlite3.connect(str(temp_db_path)) as conn:
         tables = {

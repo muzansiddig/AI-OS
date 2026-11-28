@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 
 from app.config import settings
-from app.core.logger import request_id_var
+from app.core.logger import request_id_var, trace_id_var
 from app.orchestration.model_scheduler import model_scheduler
 from app.schemas.errors import sanitize_error_message
 from app.security.auth import auth_manager
@@ -32,12 +32,24 @@ class Client:
             await self._client.aclose()
             self._client = None
 
-    def _internal_headers(self, request_id: str | None = None) -> dict[str, str]:
+    def _internal_headers(
+        self,
+        request_id: str | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> dict[str, str]:
         rid = request_id or request_id_var.get()
-        return {
+        headers = {
             "X-AI-OS-Internal-Token": auth_manager.internal_token,
             "X-Request-ID": rid,
         }
+        cur_trace = trace_id_var.get()
+        if cur_trace and cur_trace != "-":
+            headers["X-Trace-ID"] = cur_trace
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if v is not None and str(v).strip():
+                    headers[str(k)] = str(v)
+        return headers
 
     async def check_health(self, service_url: str, timeout: float | None = None) -> dict[str, Any]:
         base = service_url if service_url.startswith(("http://", "https://")) else f"http://{service_url}"
@@ -90,6 +102,7 @@ class Client:
         payload: dict[str, Any],
         timeout: float | None = None,
         request_id: str | None = None,
+        trace_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         base = service if service.startswith(("http://", "https://")) else f"http://{service}"
         url = f"{base.rstrip('/')}/chat"
@@ -101,7 +114,7 @@ class Client:
             response = await http.post(
                 url,
                 json=payload,
-                headers=self._internal_headers(request_id),
+                headers=self._internal_headers(request_id, extra_headers=trace_headers),
                 timeout=eff_timeout,
             )
             duration_ms = round((time.monotonic() - t0) * 1000.0, 2)
