@@ -1,5 +1,7 @@
 # AI-OS — Autonomous Agentic Multi-Agent Agency Platform (Local-First)
 
+**Live Deployment:** https://ai-os-gils.vercel.app/
+
 AI-OS is a local-first, security-hardened multi-agent orchestration and agency platform built on Python, FastAPI, SQLite (WAL mode), and local Ollama inference.
 
 Instead of asking *"Which agent should I use?"*, the user submits an objective — and AI-OS classifies intent safely, validates security policy, builds a dependency-aware DAG plan across specialist agents, executes real sandboxed tools, runs an independent reviewer-and-correction loop, persists durable state, and delivers verified artifacts.
