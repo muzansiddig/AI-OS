@@ -28,11 +28,14 @@ class StepSummary(BaseModel):
     summary: str = ""
     error: str | None = None
     duration_ms: float | None = None
+    attempts: int = 1
 
 
 class ChatResponse(BaseModel):
     request_id: str
     task_id: str
+    run_id: str | None = None
+    trace_id: str | None = None
     session_id: str
     state: str
     prompt: str

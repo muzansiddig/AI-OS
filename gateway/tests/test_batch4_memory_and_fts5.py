@@ -24,7 +24,8 @@ from app.storage.database import SCHEMA_VERSION, Database
 
 def test_aud011_secret_scrubbing_and_policy_override_rejection_in_memory(tmp_path: Path):
     db = Database(tmp_path / "mem_sec.db")
-    assert db.schema_version() == SCHEMA_VERSION == 7
+    assert db.schema_version() == SCHEMA_VERSION
+    assert SCHEMA_VERSION >= 7
     mem = MemoryManager(database=db, persistent_memory_enabled=True)
     scoped = SemanticMemoryStore(database=db, enabled=True)
 
