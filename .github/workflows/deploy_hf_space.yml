@@ -5,33 +5,144 @@ on:
     branches: [main]
   workflow_dispatch:
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
 jobs:
   sync-to-huggingface:
     runs-on: ubuntu-latest
     steps:
-      - name: Check Hugging Face deployment secrets
+      - name: Validate & normalize Hugging Face Spaces target
         id: check
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_SPACE_REPO: ${{ secrets.HF_SPACE_REPO }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ -z "$HF_TOKEN" ] || [ -z "$HF_SPACE_REPO" ]; then
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "Skipping Hugging Face Spaces deploy: set GitHub Secrets HF_TOKEN and HF_SPACE_REPO (e.g. your-hf-username/AI-OS)."
-          else
-            echo "configured=true" >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          token = (os.environ.get("HF_TOKEN") or "").strip()
+          raw_repo = (os.environ.get("HF_SPACE_REPO") or "").strip()
+          event_name = os.environ.get("EVENT_NAME", "push")
+          out_path = os.environ["GITHUB_OUTPUT"]
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          def set_out(k: str, v: str) -> None:
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"{k}={v}\n")
+
+          def write_summary(msg: str) -> None:
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(msg + "\n")
+
+          def handle_unavailable(reason: str) -> None:
+              set_out("ready", "false")
+              print(f"::warning::{reason}")
+              write_summary(f"### Hugging Face Spaces Sync Skipped\n\n{reason}\n")
+              if event_name == "workflow_dispatch":
+                  sys.exit(1)
+              sys.exit(0)
+
+          if not token or not raw_repo:
+              handle_unavailable(
+                  "Skipping Hugging Face Spaces deploy: set GitHub Secrets HF_TOKEN (write token) and HF_SPACE_REPO (e.g. username/AI-OS)."
+              )
+
+          # Normalize HF_SPACE_REPO if the secret was entered as a full URL or with .git / slashes
+          repo = re.sub(r"^https?://huggingface\.co/spaces/", "", raw_repo, flags=re.I)
+          repo = re.sub(r"\.git$", "", repo, flags=re.I).strip("/")
+          if not repo:
+              handle_unavailable("HF_SPACE_REPO is empty after normalization; expected format 'username/space-name'.")
+
+          headers = {"Authorization": f"Bearer {token}", "User-Agent": "AI-OS-CI/2.0"}
+
+          # 1. Verify token & resolve actual HF username
+          try:
+              req = urllib.request.Request("https://huggingface.co/api/whoami-v2", headers=headers)
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  who = json.loads(resp.read().decode("utf-8"))
+          except urllib.error.HTTPError as exc:
+              handle_unavailable(
+                  f"HF_TOKEN authentication failed (HTTP {exc.code}). Regenerate a Hugging Face Write token and update GitHub Secret HF_TOKEN."
+              )
+          except Exception as exc:
+              handle_unavailable(f"Could not reach Hugging Face API: {type(exc).__name__}.")
+
+          hf_user = str(who.get("name") or "").strip()
+          if not hf_user:
+              handle_unavailable("HF_TOKEN did not resolve to a valid Hugging Face account.")
+          print(f"::add-mask::{hf_user}")
+
+          # If user supplied only space name without owner/, attach authenticated username
+          if "/" not in repo:
+              repo = f"{hf_user}/{repo}"
+          print(f"::add-mask::{repo}")
+
+          # 2. Check whether target Space exists; if 404, try creating a Docker Space automatically
+          space_url = f"https://huggingface.co/api/spaces/{repo}"
+          exists = False
+          try:
+              req = urllib.request.Request(space_url, headers=headers)
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  exists = resp.status == 200
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  exists = False
+              else:
+                  handle_unavailable(
+                      f"Cannot access Hugging Face Space (HTTP {exc.code}). Verify HF_SPACE_REPO ('owner/space') and HF_TOKEN write scope."
+                  )
+          except Exception as exc:
+              handle_unavailable(f"Error checking Hugging Face Space: {type(exc).__name__}.")
+
+          if not exists:
+              owner, space_name = repo.split("/", 1)
+              payload = {"type": "space", "name": space_name, "sdk": "docker", "private": False}
+              if owner.lower() != hf_user.lower():
+                  payload["organization"] = owner
+              try:
+                  creq = urllib.request.Request(
+                      "https://huggingface.co/api/repos/create",
+                      data=json.dumps(payload).encode("utf-8"),
+                      headers={**headers, "Content-Type": "application/json"},
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(creq, timeout=20) as resp:
+                      exists = resp.status in (200, 201)
+              except urllib.error.HTTPError as exc:
+                  handle_unavailable(
+                      f"Target Hugging Face Space not found and auto-create failed (HTTP {exc.code}). "
+                      "Verify GitHub Secret HF_SPACE_REPO uses exact 'username/space-name' format and HF_TOKEN has Write permission."
+                  )
+              except Exception as exc:
+                  handle_unavailable(f"Failed to auto-create Hugging Face Space: {type(exc).__name__}.")
+
+          if not exists:
+              handle_unavailable("Target Hugging Face Space could not be verified.")
+
+          set_out("ready", "true")
+          set_out("hf_user", hf_user)
+          set_out("clean_repo", repo)
+          PY
 
       - name: Checkout repository
-        if: steps.check.outputs.configured == 'true'
+        if: steps.check.outputs.ready == 'true'
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
       - name: Push main branch to Hugging Face Space
-        if: steps.check.outputs.configured == 'true'
+        if: steps.check.outputs.ready == 'true'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_SPACE_REPO: ${{ secrets.HF_SPACE_REPO }}
+          HF_USER: ${{ steps.check.outputs.hf_user }}
+          CLEAN_REPO: ${{ steps.check.outputs.clean_repo }}
         run: |
-          git push --force "https://hf:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE_REPO}" HEAD:main
+          git push --force "https://${HF_USER}:${HF_TOKEN}@huggingface.co/spaces/${CLEAN_REPO}" HEAD:main
