@@ -50,7 +50,7 @@ class MemoryManager:
         ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl_seconds
         expires_at = now + ttl if ttl and ttl > 0 else None
 
-        with self._db.connection() as conn:
+        with self._db.write_transaction() as conn:
             row = conn.execute(
                 "SELECT session_id, owner_id, expires_at FROM sessions WHERE session_id = ?",
                 (sid,),
@@ -122,7 +122,7 @@ class MemoryManager:
         expires_at = ts + ttl if ttl and ttl > 0 else None
         serialized = json.dumps(content, ensure_ascii=False, default=str)
 
-        with self._db.connection() as conn:
+        with self._db.write_transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO session_messages (session_id, owner_id, role, content_json, trusted, created_at, expires_at)
@@ -202,7 +202,7 @@ class MemoryManager:
 
     def clear_session(self, owner_id: str, session_id: str) -> bool:
         """Delete a single owner-verified session and its messages safely."""
-        with self._db.connection() as conn:
+        with self._db.write_transaction() as conn:
             sess = conn.execute(
                 "SELECT owner_id FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
