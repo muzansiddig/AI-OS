@@ -3,6 +3,7 @@
 const state = {
   apiKey: sessionStorage.getItem("ai_os_api_key") || "",
   activeSessionId: null,
+  activeDesktopSessionId: null,
   connected: false,
   workspacePath: "",
 };
@@ -76,6 +77,7 @@ async function connect() {
       loadWorkspace(""),
       loadMetricsAndLogs(),
       loadConfig(),
+      loadDesktopControl(),
     ]);
   } catch (err) {
     state.connected = false;
@@ -552,6 +554,217 @@ async function toggleKillSwitch() {
   await syncKillSwitch();
 }
 
+// --- Desktop Visual Control & Permanent E-Stop (100% live Gateway API) ---
+
+async function triggerDesktopEStop(sessionId) {
+  const targetId = sessionId || state.activeDesktopSessionId;
+  if (!targetId || !state.connected) return;
+  await apiFetch(`/desktop/sessions/${encodeURIComponent(targetId)}/stop`, {
+    method: "POST",
+    body: JSON.stringify({ reason: "emergency_stop_ui_button" }),
+  });
+  await loadDesktopControl();
+}
+
+function renderDesktopLiveFrame(activeSession) {
+  const topEStop = el("desktopEStopBtn");
+  const tabEStop = el("desktopTabEStopBtn");
+  const frameApp = el("desktopFrameApp");
+  const frameState = el("desktopFrameState");
+  const frameBody = el("desktopFrameBody");
+  const frameTtl = el("desktopFrameTtl");
+  if (!frameApp || !frameState || !frameBody || !frameTtl) return;
+
+  const liveStates = new Set(["ACTIVE", "PAUSED", "APPROVED", "WINDOW_CHANGED"]);
+  if (!activeSession) {
+    state.activeDesktopSessionId = null;
+    if (topEStop) topEStop.classList.add("hidden");
+    if (tabEStop) tabEStop.disabled = true;
+    frameApp.textContent = "No active desktop session";
+    frameState.textContent = "IDLE";
+    frameState.className = "badge badge-neutral";
+    frameBody.textContent = "Screen content hidden by default. Full screenshot preview requires explicit owner approval.";
+    frameTtl.textContent = "TTL: --";
+    return;
+  }
+
+  state.activeDesktopSessionId = activeSession.session_id;
+  const isLive = liveStates.has(activeSession.state);
+  if (topEStop) {
+    topEStop.classList.toggle("hidden", !isLive);
+    topEStop.dataset.sessionId = activeSession.session_id;
+  }
+  if (tabEStop) {
+    tabEStop.disabled = !isLive;
+    tabEStop.dataset.sessionId = activeSession.session_id;
+  }
+  const appLabel = activeSession.active_app
+    ? `${activeSession.active_app} (${activeSession.active_window_title || activeSession.active_window_id || "window"})`
+    : `Apps: ${(activeSession.allowed_apps || []).join(", ") || "none"}`;
+  frameApp.textContent = appLabel;
+  frameState.textContent = activeSession.state;
+  frameState.className = `badge badge-${activeSession.state}`;
+  frameTtl.textContent = `TTL: ${Math.max(0, Math.round(activeSession.remaining_ttl_seconds || 0))}s | Approval: ${activeSession.approval_status}`;
+
+  if (activeSession.allow_full_screenshot) {
+    frameBody.textContent = `Full screenshot preview explicitly approved for ${activeSession.session_id}. Active window: ${activeSession.active_window_id || "none"}.`;
+  } else {
+    frameBody.textContent = "Sensitive screen content hidden by default (privacy shield active). Only non-sensitive window metadata is shown.";
+  }
+}
+
+async function loadDesktopControl() {
+  const capBox = el("desktopCapabilitiesBox");
+  const listBox = el("desktopSessionsList");
+  const stepsBox = el("desktopStepsList");
+  if (!capBox || !listBox || !stepsBox) return;
+
+  try {
+    const [caps, sessData] = await Promise.all([
+      apiFetch("/desktop/capabilities"),
+      apiFetch("/desktop/sessions"),
+    ]);
+    const livePlatforms = (caps.supported_live_platforms || []).join(", ") || "none (safe default / mock only)";
+    capBox.textContent = `Backend: ${caps.backend_name} | Host: ${caps.host_os} | Verified Live OS: ${livePlatforms}`;
+
+    const sessions = sessData.sessions || [];
+    listBox.innerHTML = "";
+    stepsBox.innerHTML = "";
+
+    const primary =
+      sessions.find((s) => ["ACTIVE", "PAUSED", "APPROVED", "WINDOW_CHANGED"].includes(s.state)) ||
+      sessions[0] ||
+      null;
+
+    let primaryDetail = null;
+    if (primary) {
+      primaryDetail = await apiFetch(`/desktop/sessions/${encodeURIComponent(primary.session_id)}`);
+    }
+    renderDesktopLiveFrame(primaryDetail);
+
+    if (!sessions.length) {
+      listBox.innerHTML = '<div class="muted-note">No desktop control sessions created yet.</div>';
+      stepsBox.innerHTML = '<div class="muted-note">No desktop steps executed yet.</div>';
+      return;
+    }
+
+    sessions.forEach((s) => {
+      const card = document.createElement("div");
+      card.className = "task-card";
+      const actionsText = (s.allowed_actions || []).join(", ") || "none";
+      const appsText = (s.allowed_apps || []).join(", ") || "none";
+      const reasonLine = s.failure_reason || s.stop_reason ? `<div class="muted-note">Reason: ${escapeHtml(s.failure_reason || s.stop_reason)}</div>` : "";
+      card.innerHTML = `
+        <div class="panel-header" style="margin-bottom:2px;">
+          <strong>${escapeHtml(s.session_id)}</strong>
+          <span class="badge badge-${escapeHtml(s.state)}">${escapeHtml(s.state)}</span>
+        </div>
+        <div class="muted-note">Apps: ${escapeHtml(appsText)} | Approval: ${escapeHtml(s.approval_status)} | TTL: ${Math.max(0, Math.round(s.remaining_ttl_seconds || 0))}s</div>
+        <div class="muted-note">Actions: ${escapeHtml(actionsText)}</div>
+        ${reasonLine}
+      `;
+      const btnRow = document.createElement("div");
+      btnRow.className = "task-actions";
+
+      if (s.state === "PENDING_APPROVAL") {
+        const approveBtn = document.createElement("button");
+        approveBtn.className = "btn btn-sm btn-primary";
+        approveBtn.textContent = "Approve";
+        approveBtn.addEventListener("click", async () => {
+          await apiFetch(`/desktop/sessions/${encodeURIComponent(s.session_id)}/approve`, {
+            method: "POST",
+            body: JSON.stringify({
+              plan_digest: s.plan_digest,
+              allow_full_screenshot: false,
+              approval_source: "ui_authenticated",
+              approval_location: "local_dashboard",
+            }),
+          });
+          await loadDesktopControl();
+        });
+        btnRow.appendChild(approveBtn);
+      }
+
+      if (s.state === "APPROVED") {
+        const actBtn = document.createElement("button");
+        actBtn.className = "btn btn-sm btn-primary";
+        actBtn.textContent = "Activate";
+        actBtn.addEventListener("click", async () => {
+          await apiFetch(`/desktop/sessions/${encodeURIComponent(s.session_id)}/activate`, { method: "POST" });
+          await loadDesktopControl();
+        });
+        btnRow.appendChild(actBtn);
+      }
+
+      if (s.state === "ACTIVE") {
+        const pauseBtn = document.createElement("button");
+        pauseBtn.className = "btn btn-sm";
+        pauseBtn.textContent = "Pause";
+        pauseBtn.addEventListener("click", async () => {
+          await apiFetch(`/desktop/sessions/${encodeURIComponent(s.session_id)}/pause`, { method: "POST" });
+          await loadDesktopControl();
+        });
+        btnRow.appendChild(pauseBtn);
+      }
+
+      if (s.state === "PAUSED" || s.state === "WINDOW_CHANGED") {
+        const resumeBtn = document.createElement("button");
+        resumeBtn.className = "btn btn-sm btn-primary";
+        resumeBtn.textContent = "Resume";
+        resumeBtn.addEventListener("click", async () => {
+          await apiFetch(`/desktop/sessions/${encodeURIComponent(s.session_id)}/resume`, { method: "POST" });
+          await loadDesktopControl();
+        });
+        btnRow.appendChild(resumeBtn);
+      }
+
+      if (!["STOPPED", "APPROVAL_EXPIRED", "APPROVAL_REVOKED", "FAILED", "APP_LIMIT_REACHED"].includes(s.state)) {
+        const stopBtn = document.createElement("button");
+        stopBtn.className = "btn btn-sm btn-estop";
+        stopBtn.textContent = "توقف كل التحكم";
+        stopBtn.addEventListener("click", () => triggerDesktopEStop(s.session_id));
+        btnRow.appendChild(stopBtn);
+
+        const revBtn = document.createElement("button");
+        revBtn.className = "btn btn-sm btn-danger";
+        revBtn.textContent = "Revoke";
+        revBtn.addEventListener("click", async () => {
+          await apiFetch(`/desktop/sessions/${encodeURIComponent(s.session_id)}/revoke`, {
+            method: "POST",
+            body: JSON.stringify({ reason: "revoked_from_dashboard" }),
+          });
+          await loadDesktopControl();
+        });
+        btnRow.appendChild(revBtn);
+      }
+
+      card.appendChild(btnRow);
+      listBox.appendChild(card);
+    });
+
+    const steps = (primaryDetail && primaryDetail.steps) || [];
+    if (!steps.length) {
+      stepsBox.innerHTML = '<div class="muted-note">No desktop steps executed yet.</div>';
+    } else {
+      steps.forEach((st) => {
+        const sc = document.createElement("div");
+        sc.className = "task-card";
+        sc.innerHTML = `
+          <div class="panel-header" style="margin-bottom:2px;">
+            <span><strong>${escapeHtml(st.action)}</strong> (${escapeHtml(st.app_name || "-")})</span>
+            <span class="badge badge-${escapeHtml((st.status || "info").toUpperCase())}">${escapeHtml(st.status)}</span>
+          </div>
+          <div class="muted-note">Target: ${escapeHtml(st.target_identifier || "-")} | ${escapeHtml(st.duration_ms ?? 0)} ms</div>
+          ${st.failure_or_stop_reason ? `<div class="muted-note">Failure/Stop: ${escapeHtml(st.failure_or_stop_reason)}</div>` : ""}
+        `;
+        stepsBox.appendChild(sc);
+      });
+    }
+  } catch (err) {
+    capBox.textContent = `Desktop control status error: ${err.message}`;
+  }
+}
+
 setupTabs();
 el("connectBtn").addEventListener("click", async () => {
   await connect();
@@ -564,6 +777,9 @@ el("refreshAgentsBtn").addEventListener("click", loadAgents);
 el("refreshAgencyBtn").addEventListener("click", loadAgency);
 if (el("refreshDecisionsBtn")) el("refreshDecisionsBtn").addEventListener("click", loadDecisions);
 if (el("killSwitchBtn")) el("killSwitchBtn").addEventListener("click", toggleKillSwitch);
+if (el("refreshDesktopBtn")) el("refreshDesktopBtn").addEventListener("click", loadDesktopControl);
+if (el("desktopEStopBtn")) el("desktopEStopBtn").addEventListener("click", () => triggerDesktopEStop());
+if (el("desktopTabEStopBtn")) el("desktopTabEStopBtn").addEventListener("click", () => triggerDesktopEStop());
 el("runAgencyBtn").addEventListener("click", launchAgencyRun);
 el("refreshTasksBtn").addEventListener("click", loadTasks);
 el("refreshJobsBtn").addEventListener("click", loadJobs);

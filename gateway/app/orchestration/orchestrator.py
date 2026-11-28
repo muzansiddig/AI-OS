@@ -246,6 +246,26 @@ class Orchestrator:
             results=task["results"],
             error="Cancelled by user.",
         )
+        # Propagate task cancellation to any non-terminal desktop sessions bound to this task
+        try:
+            now_ts = time.time()
+            with self._db.write_transaction() as conn:
+                ds_rows = conn.execute(
+                    "SELECT session_id FROM desktop_sessions WHERE task_id = ? AND owner_id = ? AND state NOT IN ('STOPPED', 'APPROVAL_EXPIRED', 'APPROVAL_REVOKED', 'FAILED', 'APP_LIMIT_REACHED')",
+                    (task_id, owner_id),
+                ).fetchall()
+                for dr in ds_rows:
+                    dsid = str(dr["session_id"])
+                    conn.execute(
+                        "UPDATE desktop_sessions SET state = 'STOPPED', stopped_at = COALESCE(stopped_at, ?), stop_reason = 'parent_task_cancelled', lease_version = lease_version + 1, updated_at = ? WHERE session_id = ?",
+                        (now_ts, now_ts, dsid),
+                    )
+                    conn.execute(
+                        "UPDATE desktop_permissions SET status = 'revoked', revoked_at = ? WHERE session_id = ? AND status IN ('pending', 'granted')",
+                        (now_ts, dsid),
+                    )
+        except Exception:
+            pass
         self._db.record_audit("task_cancel", "cancelled", owner_id=owner_id, resource=task_id)
         return self.get_task(owner_id, task_id) or task
 

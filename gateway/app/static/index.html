@@ -15,6 +15,7 @@
         <span class="badge badge-neutral" id="sandboxBadge">Checking sandbox...</span>
         <span class="badge badge-neutral" id="rssBadge">RAM: --</span>
         <button id="killSwitchBtn" class="btn btn-sm btn-danger" title="Emergency Execution Kill Switch">Kill Switch: OFF</button>
+        <button id="desktopEStopBtn" class="btn btn-sm btn-estop hidden" title="Immediate Desktop Control Emergency Stop">توقف كل التحكم</button>
       </div>
       <div class="auth-bar">
         <input type="password" id="apiKeyInput" placeholder="Bearer / API Key (AI_OS_API_KEY)" autocomplete="off" />
@@ -92,6 +93,7 @@
           <button class="tab-btn" data-tab="agency">Agency</button>
           <button class="tab-btn" data-tab="decisions">Decisions</button>
           <button class="tab-btn" data-tab="jobs">Jobs</button>
+          <button class="tab-btn" data-tab="desktop">Desktop Control</button>
           <button class="tab-btn" data-tab="workspace">Workspace</button>
           <button class="tab-btn" data-tab="logs">Logs</button>
           <button class="tab-btn" data-tab="config">Config</button>
@@ -163,6 +165,41 @@
               <h2>Dead-Letter Queue (DLQ)</h2>
             </div>
             <div id="dlqList" class="task-list"></div>
+          </div>
+        </section>
+
+        <section class="tab-panel" id="tab-desktop">
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Desktop Control</h2>
+              <button id="refreshDesktopBtn" class="btn btn-sm">Refresh</button>
+            </div>
+            <div id="desktopCapabilitiesBox" class="muted-note">Connect to inspect desktop automation capabilities.</div>
+            <div id="desktopLiveFrame" class="desktop-live-frame">
+              <div class="desktop-frame-bar">
+                <span id="desktopFrameApp">No active desktop session</span>
+                <span class="badge badge-neutral" id="desktopFrameState">IDLE</span>
+              </div>
+              <div id="desktopFrameBody" class="desktop-privacy-shield">
+                Screen content hidden by default. Full screenshot preview requires explicit owner approval.
+              </div>
+              <div class="desktop-frame-footer">
+                <span id="desktopFrameTtl" class="muted-note">TTL: --</span>
+                <button id="desktopTabEStopBtn" class="btn btn-sm btn-estop" disabled>توقف كل التحكم</button>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Desktop Sessions &amp; Approvals</h2>
+            </div>
+            <div id="desktopSessionsList" class="task-list"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Executed Steps &amp; Failure Reason</h2>
+            </div>
+            <div id="desktopStepsList" class="task-list"></div>
           </div>
         </section>
 

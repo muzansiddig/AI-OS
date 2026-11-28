@@ -194,8 +194,53 @@ body {
 .badge-COMPLETED, .badge-healthy { background: #14532d; color: #86efac; }
 .badge-RUNNING, .badge-PLANNING, .badge-VERIFYING, .badge-QUEUED, .badge-RETRY_SCHEDULED { background: #0c4a6e; color: #7dd3fc; }
 .badge-WAITING_FOR_APPROVAL { background: #78350f; color: #fde68a; }
-.badge-FAILED, .badge-DEAD_LETTER, .badge-unhealthy { background: #7f1d1d; color: #fca5a5; }
-.badge-CANCELLED { background: #374151; color: #d1d5db; }
+.badge-FAILED, .badge-DEAD_LETTER, .badge-unhealthy, .badge-APPROVAL_REVOKED, .badge-APPROVAL_EXPIRED, .badge-DENIED { background: #7f1d1d; color: #fca5a5; }
+.badge-CANCELLED, .badge-STOPPED { background: #374151; color: #d1d5db; }
+.badge-ACTIVE { background: #14532d; color: #86efac; }
+.badge-APPROVED { background: #0c4a6e; color: #7dd3fc; }
+.badge-PENDING_APPROVAL, .badge-PAUSED, .badge-WINDOW_CHANGED { background: #78350f; color: #fde68a; }
+
+.hidden { display: none !important; }
+.btn-estop {
+  background: #dc2626;
+  border: 1px solid #f87171;
+  color: #fff;
+  font-weight: 700;
+}
+.btn-estop:hover:not(:disabled) { background: #b91c1c; }
+.btn-estop:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.desktop-live-frame {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  margin-top: 6px;
+}
+.desktop-frame-bar, .desktop-frame-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 8px;
+  background: #121820;
+  font-size: 11px;
+  gap: 6px;
+}
+.desktop-privacy-shield {
+  padding: 12px 10px;
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: repeating-linear-gradient(
+    -45deg,
+    #111720,
+    #111720 8px,
+    #161f2b 8px,
+    #161f2b 16px
+  );
+}
 
 .task-list { display: flex; flex-direction: column; gap: 8px; }
 .task-card {

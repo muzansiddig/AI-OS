@@ -40,6 +40,17 @@ class MetricsRegistry:
         self._failure_classes: dict[str, int] = defaultdict(int)
         self._span_exporters: list[SpanExporterFn] = []
         self._spans_recorded: int = 0
+        # Desktop visual control metrics (STRICTLY zero task_id/owner_id Prometheus labels!)
+        self._desktop_active_sessions: int = 0
+        self._desktop_actions_succeeded: int = 0
+        self._desktop_actions_failed: int = 0
+        self._desktop_stop_latency_sum_ms: float = 0.0
+        self._desktop_stop_latency_count: int = 0
+        self._desktop_stop_latency_max_ms: float = 0.0
+        self._desktop_window_mismatch_total: int = 0
+        self._desktop_permission_denied_total: int = 0
+        self._desktop_session_duration_sum_s: float = 0.0
+        self._desktop_session_duration_count: int = 0
 
     def register_span_exporter(self, exporter: SpanExporterFn) -> None:
         """Attach an optional OpenTelemetry or custom span exporter callback."""
@@ -123,6 +134,41 @@ class MetricsRegistry:
         with self._lock:
             self._failure_classes[error_class.strip().lower() or "unknown"] += 1
 
+    # --- Desktop Visual Control Metrics (zero high-cardinality labels) ---
+
+    def set_desktop_active_sessions(self, count: int) -> None:
+        with self._lock:
+            self._desktop_active_sessions = max(0, int(count))
+
+    def record_desktop_action(self, *, succeeded: bool) -> None:
+        with self._lock:
+            if succeeded:
+                self._desktop_actions_succeeded += 1
+            else:
+                self._desktop_actions_failed += 1
+
+    def record_desktop_stop_latency(self, latency_ms: float) -> None:
+        val = max(0.0, float(latency_ms))
+        with self._lock:
+            self._desktop_stop_latency_sum_ms += val
+            self._desktop_stop_latency_count += 1
+            if val > self._desktop_stop_latency_max_ms:
+                self._desktop_stop_latency_max_ms = val
+
+    def record_desktop_window_mismatch(self) -> None:
+        with self._lock:
+            self._desktop_window_mismatch_total += 1
+
+    def record_desktop_permission_denied(self) -> None:
+        with self._lock:
+            self._desktop_permission_denied_total += 1
+
+    def record_desktop_session_duration(self, duration_seconds: float) -> None:
+        val = max(0.0, float(duration_seconds))
+        with self._lock:
+            self._desktop_session_duration_sum_s += val
+            self._desktop_session_duration_count += 1
+
     def snapshot(
         self,
         *,
@@ -152,6 +198,25 @@ class MetricsRegistry:
             cancels_total = self._job_cancellations_total
             failure_classes = dict(self._failure_classes)
             spans_total = self._spans_recorded
+            desktop_view = {
+                "active_sessions": self._desktop_active_sessions,
+                "actions_succeeded": self._desktop_actions_succeeded,
+                "actions_failed": self._desktop_actions_failed,
+                "stop_latency_avg_ms": (
+                    round(self._desktop_stop_latency_sum_ms / self._desktop_stop_latency_count, 3)
+                    if self._desktop_stop_latency_count
+                    else 0.0
+                ),
+                "stop_latency_max_ms": round(self._desktop_stop_latency_max_ms, 3),
+                "stop_count": self._desktop_stop_latency_count,
+                "window_mismatch_total": self._desktop_window_mismatch_total,
+                "permission_denied_total": self._desktop_permission_denied_total,
+                "session_duration_avg_seconds": (
+                    round(self._desktop_session_duration_sum_s / self._desktop_session_duration_count, 3)
+                    if self._desktop_session_duration_count
+                    else 0.0
+                ),
+            }
 
         rss_mb = None
         if psutil is not None:
@@ -178,6 +243,7 @@ class MetricsRegistry:
             "model_scheduler": model_stats or {},
             "event_bus": event_bus_stats or {},
             "spans_recorded": spans_total,
+            "desktop": desktop_view,
         }
 
     def to_prometheus(
@@ -234,6 +300,33 @@ class MetricsRegistry:
             lines.append(f"ai_os_model_calls_total {int(model_stats.get('total_calls', 0))}")
             lines.append(f"ai_os_model_prompt_tokens_total {int(model_stats.get('total_prompt_tokens', 0))}")
             lines.append(f"ai_os_model_completion_tokens_total {int(model_stats.get('total_completion_tokens', 0))}")
+        desk = snap.get("desktop") or {}
+        lines.extend(
+            [
+                "# HELP ai_os_desktop_active_sessions Currently active desktop control sessions",
+                "# TYPE ai_os_desktop_active_sessions gauge",
+                f"ai_os_desktop_active_sessions {int(desk.get('active_sessions', 0))}",
+                "# HELP ai_os_desktop_actions_total Desktop automation actions by outcome",
+                "# TYPE ai_os_desktop_actions_total counter",
+                f'ai_os_desktop_actions_total{{outcome="succeeded"}} {int(desk.get("actions_succeeded", 0))}',
+                f'ai_os_desktop_actions_total{{outcome="failed"}} {int(desk.get("actions_failed", 0))}',
+                "# HELP ai_os_desktop_stop_latency_ms_avg Average E-Stop latency in milliseconds",
+                "# TYPE ai_os_desktop_stop_latency_ms_avg gauge",
+                f"ai_os_desktop_stop_latency_ms_avg {float(desk.get('stop_latency_avg_ms', 0.0))}",
+                "# HELP ai_os_desktop_stop_latency_ms_max Max E-Stop latency in milliseconds",
+                "# TYPE ai_os_desktop_stop_latency_ms_max gauge",
+                f"ai_os_desktop_stop_latency_ms_max {float(desk.get('stop_latency_max_ms', 0.0))}",
+                "# HELP ai_os_desktop_window_mismatch_total Unexpected window mismatch events",
+                "# TYPE ai_os_desktop_window_mismatch_total counter",
+                f"ai_os_desktop_window_mismatch_total {int(desk.get('window_mismatch_total', 0))}",
+                "# HELP ai_os_desktop_permission_denied_total Desktop permission denied events",
+                "# TYPE ai_os_desktop_permission_denied_total counter",
+                f"ai_os_desktop_permission_denied_total {int(desk.get('permission_denied_total', 0))}",
+                "# HELP ai_os_desktop_session_duration_seconds_avg Average desktop session duration in seconds",
+                "# TYPE ai_os_desktop_session_duration_seconds_avg gauge",
+                f"ai_os_desktop_session_duration_seconds_avg {float(desk.get('session_duration_avg_seconds', 0.0))}",
+            ]
+        )
         return "\n".join(lines) + "\n"
 
 
