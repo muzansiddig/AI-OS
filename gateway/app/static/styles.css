@@ -53,7 +53,7 @@ body {
   outline: none;
   border-color: var(--primary);
 }
-.auth-bar input { width: 220px; }
+.auth-bar input { width: 235px; }
 .full-input { width: 100%; margin-bottom: 8px; padding: 6px 8px; font-size: 12px; }
 .inline-form { display: flex; gap: 6px; margin-bottom: 8px; }
 .inline-form input { flex: 1; min-width: 0; padding: 4px 8px; font-size: 12px; }
@@ -94,16 +94,17 @@ body {
 }
 .inspector { border-right: none; border-left: 1px solid var(--border); }
 
-.tab-bar { display: flex; gap: 4px; flex-wrap: wrap; }
+.tab-bar { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
 .tab-btn {
-  flex: 1;
   background: var(--bg);
   color: var(--muted);
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 5px 6px;
+  padding: 5px 4px;
   font-size: 12px;
   cursor: pointer;
+  text-align: center;
+  white-space: nowrap;
 }
 .tab-btn.active { background: var(--primary); border-color: var(--primary); color: #fff; font-weight: 600; }
 .tab-panel { display: none; flex-direction: column; gap: 12px; }
@@ -298,6 +299,11 @@ body {
 }
 
 @media (max-width: 1080px) {
-  .workspace-grid { grid-template-columns: 1fr; overflow-y: auto; }
-  body { overflow: auto; height: auto; }
+  body { overflow-y: auto; height: auto; }
+  .app-shell { height: auto; min-height: 100vh; }
+  .workspace-grid { grid-template-columns: 1fr; overflow: visible; }
+  .sidebar, .inspector { overflow: visible; border-right: none; border-left: none; border-bottom: 1px solid var(--border); }
+  .chat-pane { min-height: 420px; border-bottom: 1px solid var(--border); }
+  .chat-composer textarea { min-height: 68px; }
+  .auth-bar input { width: 100%; max-width: 240px; }
 }

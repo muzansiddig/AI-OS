@@ -19,7 +19,7 @@
         <button id="desktopEStopBtn" class="btn btn-sm btn-estop hidden" title="Immediate Desktop Control Emergency Stop">توقف كل التحكم</button>
       </div>
       <div class="auth-bar">
-        <input type="password" id="apiKeyInput" placeholder="Bearer / API Key (AI_OS_API_KEY)" autocomplete="off" aria-label="API Key" />
+        <input type="password" id="apiKeyInput" placeholder="API Key (AI_OS_API_KEY)" autocomplete="off" aria-label="API Key" />
         <button id="connectBtn" class="btn btn-primary">Connect</button>
         <button id="disconnectBtn" class="btn btn-sm hidden" title="Disconnect and clear saved session key">Disconnect</button>
         <span class="auth-status" id="authStatus">Disconnected</span>
@@ -59,7 +59,7 @@
             <button id="clearMemoryBtn" class="btn btn-sm btn-danger">Clear</button>
           </div>
           <div class="inline-form">
-            <input type="text" id="memorySearchInput" placeholder="Search project/pref memory..." />
+            <input type="text" id="memorySearchInput" placeholder="Search project/pref memory..." aria-label="Search memory" />
             <button id="memorySearchBtn" class="btn btn-sm">Go</button>
           </div>
           <div id="memoryInfo" class="muted-note">Connect to inspect session &amp; long-term memory.</div>
@@ -93,21 +93,21 @@
         </div>
 
         <form id="chatForm" class="chat-composer">
-          <textarea id="promptInput" rows="2" placeholder="Ask a question, request code, research a topic, or describe a multi-step task... (Enter to send, Shift+Enter for new line)" required></textarea>
+          <textarea id="promptInput" rows="2" aria-label="Chat prompt" placeholder="Ask a question, request code, research a topic, or describe a multi-step task... (Enter to send, Shift+Enter for new line)" required></textarea>
           <button type="submit" id="sendBtn" class="btn btn-primary">Send</button>
         </form>
       </main>
 
       <aside class="inspector">
-        <nav class="tab-bar" id="inspectorTabs">
-          <button class="tab-btn active" data-tab="tasks">Tasks</button>
-          <button class="tab-btn" data-tab="agency">Agency</button>
-          <button class="tab-btn" data-tab="decisions">Decisions</button>
-          <button class="tab-btn" data-tab="jobs">Jobs</button>
-          <button class="tab-btn" data-tab="desktop">Desktop Control</button>
-          <button class="tab-btn" data-tab="workspace">Workspace</button>
-          <button class="tab-btn" data-tab="logs">Logs</button>
-          <button class="tab-btn" data-tab="config">Config</button>
+        <nav class="tab-bar" id="inspectorTabs" role="tablist" aria-label="Operations Inspector">
+          <button class="tab-btn active" data-tab="tasks" role="tab" aria-selected="true">Tasks</button>
+          <button class="tab-btn" data-tab="agency" role="tab" aria-selected="false">Agency</button>
+          <button class="tab-btn" data-tab="decisions" role="tab" aria-selected="false">Decisions</button>
+          <button class="tab-btn" data-tab="jobs" role="tab" aria-selected="false">Jobs</button>
+          <button class="tab-btn" data-tab="desktop" role="tab" aria-selected="false" title="Desktop Control">Desktop</button>
+          <button class="tab-btn" data-tab="workspace" role="tab" aria-selected="false">Workspace</button>
+          <button class="tab-btn" data-tab="logs" role="tab" aria-selected="false">Logs</button>
+          <button class="tab-btn" data-tab="config" role="tab" aria-selected="false">Config</button>
         </nav>
 
         <section class="tab-panel active" id="tab-tasks">
@@ -138,7 +138,7 @@
               <button id="refreshAgencyBtn" class="btn btn-sm">Refresh</button>
             </div>
             <div class="inline-form">
-              <select id="agencyTypeSelect" class="btn btn-sm">
+              <select id="agencyTypeSelect" class="btn btn-sm" aria-label="Agency Type">
                 <option value="auto">Auto-Detect</option>
                 <option value="research">Research Agency</option>
                 <option value="software_engineering">Software Engineering</option>
@@ -146,7 +146,7 @@
               </select>
               <button id="runAgencyBtn" class="btn btn-sm btn-primary">Launch</button>
             </div>
-            <input type="text" id="agencyObjectiveInput" class="full-input" placeholder="Enter multi-agent objective..." />
+            <input type="text" id="agencyObjectiveInput" class="full-input" placeholder="Enter multi-agent objective..." aria-label="Multi-agent objective" />
             <div id="agencyRunsList" class="task-list">
               <div class="muted-note">Connect to launch or inspect multi-agent runs.</div>
             </div>
