@@ -154,6 +154,14 @@ class AgencyManager:
         agency_type: Literal["research", "software_engineering", "data_analysis"],
         options: dict[str, Any] | None = None,
     ) -> list[AgencyTaskNode]:
+        """Build a deterministic DAG plan for the requested agency type.
+
+        Explicit opt-in demo options (both default to ``False``):
+        - ``simulate_incomplete_first_draft`` (research): intentionally omits sections on rev 0
+          to demonstrate the independent reviewer rejection and revision loop.
+        - ``inject_defect_for_review_loop`` (software_engineering): intentionally omits an owner
+          check in the TaskFlow template on rev 0 so QA catches and triggers a rev 1 fix.
+        """
         opts = options or {}
 
         if agency_type == "research":
@@ -165,7 +173,8 @@ class AgencyManager:
                     dependencies=[],
                     inputs={
                         "evidence_file": opts.get("evidence_file"),
-                        "simulate_incomplete_first_draft": bool(opts.get("simulate_incomplete_first_draft", True)),
+                        # Explicit opt-in demo option (defaults to False).
+                        "simulate_incomplete_first_draft": bool(opts.get("simulate_incomplete_first_draft", False)),
                     },
                     review_agent_id="security_reviewer_agent",
                     review_inputs={"review_mode": "research"},
@@ -217,7 +226,8 @@ class AgencyManager:
                     objective="Implement authenticated SQLite CRUD backend service & FastAPI API",
                     agent_id="backend_developer_agent",
                     dependencies=["t_arch"],
-                    inputs={"inject_defect_for_review_loop": bool(opts.get("inject_defect_for_review_loop", True))},
+                    # Explicit opt-in demo option (defaults to False).
+                    inputs={"inject_defect_for_review_loop": bool(opts.get("inject_defect_for_review_loop", False))},
                     review_agent_id="qa_engineer_agent",
                     max_revisions=2,
                 ),
