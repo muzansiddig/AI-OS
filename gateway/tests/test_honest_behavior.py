@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -97,4 +98,89 @@ def test_uncovered_software_objective_fails_without_working_llm(tmp_path: Path):
     assert run_dead["error"] and "Unsupported" in run_dead["error"]
     assert run_dead["artifacts"] == []
     assert not list((tmp_path / "dead" / "ws").rglob("task_app.py"))
+
+
+def test_llm_path_derives_prd_and_requirements_from_objective_without_taskflow(tmp_path: Path):
+    """On the LLM path, PRD and requirements must derive from the user's objective without hardcoded TaskFlow text."""
+    vet_objective = "Build a veterinary appointment booking service for pet clinics"
+
+    def vet_llm_double(agent_id: str, _sys_p: str, user_p: str) -> str:
+        if agent_id == "agency_manager":
+            return json.dumps(
+                {
+                    "agency_type": "software_engineering",
+                    "rationale": "Veterinary clinic booking PRD and requirements flow",
+                    "tasks": [
+                        {"task_id": "t_prd", "objective": "Write PRD", "agent_id": "product_manager_agent", "dependencies": []},
+                        {"task_id": "t_req", "objective": "Analyze requirements", "agent_id": "requirements_analyst_agent", "dependencies": ["t_prd"]},
+                    ],
+                }
+            )
+        if agent_id == "product_manager_agent":
+            assert "veterinary appointment booking" in user_p.lower()
+            return json.dumps(
+                {
+                    "reasoning": "Focus on pet clinic scheduling and conflict prevention.",
+                    "decision": "Support pet registration and vet slot booking",
+                    "architecture_choices": {
+                        "product": "VetCare Appointment Scheduler",
+                        "functional_requirements": [
+                            "Register pets and owner contact profiles",
+                            "Schedule, reschedule, and cancel vet appointments without double-booking",
+                        ],
+                        "acceptance_criteria": [
+                            "Double-booking the same veterinarian slot returns an error",
+                            "Automated tests pass with exit code 0",
+                        ],
+                    },
+                }
+            )
+        if agent_id == "requirements_analyst_agent":
+            return json.dumps(
+                {
+                    "reasoning": "Decompose clinic entities and slot validation edge cases.",
+                    "decision": "Define pets, veterinarians, and appointments entities",
+                    "architecture_choices": {
+                        "data_entities": ["pet_owners", "pets", "veterinarians", "appointments"],
+                        "edge_cases": [
+                            "Booking an already-occupied veterinarian time slot returns 409 Conflict",
+                            "Cancelling an unknown appointment returns 404 Not Found",
+                        ],
+                    },
+                }
+            )
+        return json.dumps({"reasoning": "proceed", "decision": "execute"})
+
+    sched = ModelScheduler(max_concurrency=1, test_backend=vet_llm_double)
+    mgr, alice = _make_isolated_manager(tmp_path, use_live_ollama=True, scheduler=sched)
+    run = mgr.run_agency(
+        principal=alice,
+        objective=vet_objective,
+        agency_type="software_engineering",
+    )
+
+    assert run["state"] == "COMPLETED", f"Unexpected error: {run['error']}"
+    proj_dir = tmp_path / "ws" / "owners" / "alice" / "projects" / run["run_id"]
+    prd_text = (proj_dir / "prd.json").read_text(encoding="utf-8")
+    req_text = (proj_dir / "requirements_spec.json").read_text(encoding="utf-8")
+    prd = json.loads(prd_text)
+    spec = json.loads(req_text)
+
+    assert prd["source"] == "llm_derived"
+    assert prd["product"] == "VetCare Appointment Scheduler"
+    assert prd["objective"] == vet_objective
+    assert "TaskFlow" not in prd_text
+    assert "PBKDF2" not in prd_text
+
+    assert spec["source"] == "llm_derived"
+    assert spec["objective"] == vet_objective
+    assert spec["data_entities"] == ["pet_owners", "pets", "veterinarians", "appointments"]
+    assert "task_fields" not in spec
+    assert "TaskFlow" not in req_text
+    assert "Blank task title" not in req_text
+
+    # Stored memory summary must also be objective-derived, not hardcoded TaskFlow
+    stored = mgr._memory.list_items(owner_id=alice.owner_id, namespace="project", scope_id=run["run_id"])
+    assert stored and all("TaskFlow" not in item["content"] for item in stored)
+
 

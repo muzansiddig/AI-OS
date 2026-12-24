@@ -298,6 +298,7 @@ class SpecialistRuntime:
                     ctx.inputs["llm_generated_files"] = list(llm_written_files)
 
             # CAUSAL LINK 2: Propagate validated model architecture/decision choices into agent inputs
+            ctx.inputs["llm_succeeded"] = bool(llm_meta.get("succeeded"))
             if parsed_decision is not None:
                 ctx.inputs["llm_decision"] = parsed_decision.model_dump()
                 if parsed_decision.architecture_choices:
@@ -386,6 +387,7 @@ class SpecialistRuntime:
             ),
             user_prompt=(
                 f"Context ID: {ctx.context_id}\n"
+                f"Run objective: {ctx.inputs.get('run_objective') or ctx.objective}\n"
                 f"Task ({ctx.task_id}): {ctx.objective}\n"
                 f"Workspace subdir: {ctx.workspace_subdir}\n"
                 f"Upstream artifacts: {[a.get('name') for a in ctx.upstream_artifacts[:10]]}"
@@ -533,29 +535,100 @@ class SpecialistRuntime:
 
     # --- 4. Product Manager Agent ---
     def _exec_product_manager_agent(self, profile: AgentProfile, ctx: AgentExecutionContext, call) -> AgentResult:
-        prd = {
-            "product": "TaskFlow Local Task Manager",
-            "objective": ctx.objective,
-            "functional_requirements": [
-                "User registration & salted PBKDF2-HMAC-SHA256 password authentication with Bearer session tokens",
-                "Owner-isolated Task CRUD (create, list, get, update status/title, delete)",
-                "SQLite persistence surviving restarts",
-                "Automated unit + integration tests verifying auth, CRUD, and cross-user isolation",
-            ],
-            "acceptance_criteria": [
-                "Unauthenticated requests rejected",
-                "User B cannot read, update, or delete User A's tasks",
-                "All pytest tests execute and pass with exit code 0",
-                "Static security scan reports 0 HIGH/CRITICAL findings",
-            ],
-        }
+        run_objective = str(ctx.inputs.get("run_objective") or ctx.objective).strip()
+        on_llm_path = bool(ctx.inputs.get("llm_succeeded")) or bool(ctx.inputs.get("llm_decision"))
         out_path = f"{ctx.workspace_subdir}/prd.json"
+
+        llm_files = list(ctx.inputs.get("llm_generated_files") or [])
+        if any(Path(p).name == "prd.json" for p in llm_files):
+            rd = call("workspace_read_file", {"path": out_path})
+            try:
+                prd = json.loads(rd.output["content"]) if rd.success else {"objective": run_objective}
+            except json.JSONDecodeError:
+                prd = {"objective": run_objective, "raw_prd": rd.output.get("content", "") if rd.success else ""}
+            call("memory_store", {
+                "namespace": "project",
+                "scope_id": ctx.run_id,
+                "key": "prd_summary",
+                "content": f"LLM-generated PRD for objective: {run_objective[:300]}",
+                "tags": ["prd", "requirements"],
+            })
+            return AgentResult(
+                agent_id=profile.agent_id,
+                task_id=ctx.task_id,
+                context_id=ctx.context_id,
+                success=True,
+                summary=f"Authored LLM-generated PRD at {out_path}.",
+                data={"artifact_path": out_path, "prd": prd},
+            )
+
+        if on_llm_path:
+            llm_decision = ctx.inputs.get("llm_decision") or {}
+            llm_choices = ctx.inputs.get("llm_architecture_choices") or {}
+            raw_reqs = llm_choices.get("functional_requirements")
+            if isinstance(raw_reqs, list) and [str(r).strip() for r in raw_reqs if str(r).strip()]:
+                functional_reqs = [str(r).strip() for r in raw_reqs if str(r).strip()]
+            else:
+                functional_reqs = [run_objective]
+                decision_text = str(llm_decision.get("decision") or "").strip()
+                if decision_text and decision_text.lower() not in {"execute", "execute role", "proceed"}:
+                    functional_reqs.append(decision_text)
+                for rec in llm_decision.get("next_recommendations") or []:
+                    rec_text = str(rec).strip()
+                    if rec_text and rec_text not in functional_reqs:
+                        functional_reqs.append(rec_text)
+
+            raw_ac = llm_choices.get("acceptance_criteria")
+            if isinstance(raw_ac, list) and [str(a).strip() for a in raw_ac if str(a).strip()]:
+                acceptance_criteria = [str(a).strip() for a in raw_ac if str(a).strip()]
+            else:
+                acceptance_criteria = [
+                    f"Implementation satisfies the user objective: {run_objective}",
+                    "Core behavior and error handling are verified by automated pytest tests (exit code 0)",
+                    "Static security scan reports 0 HIGH/CRITICAL findings",
+                ]
+
+            prd = {
+                "product": str(llm_choices.get("product") or run_objective),
+                "objective": run_objective,
+                "source": "llm_derived",
+                "functional_requirements": functional_reqs,
+                "acceptance_criteria": acceptance_criteria,
+            }
+            if llm_decision.get("reasoning"):
+                prd["llm_reasoning"] = str(llm_decision["reasoning"])
+            memory_summary = (
+                f"Objective-derived PRD for '{run_objective[:200]}' "
+                f"with {len(functional_reqs)} functional requirement(s)."
+            )
+        else:
+            if not template_covers(run_objective):
+                return self._unsupported_without_llm(profile, ctx)
+            prd = {
+                "product": "TaskFlow Local Task Manager",
+                "objective": run_objective,
+                "source": "built_in_taskflow_template",
+                "functional_requirements": [
+                    "User registration & salted PBKDF2-HMAC-SHA256 password authentication with Bearer session tokens",
+                    "Owner-isolated Task CRUD (create, list, get, update status/title, delete)",
+                    "SQLite persistence surviving restarts",
+                    "Automated unit + integration tests verifying auth, CRUD, and cross-user isolation",
+                ],
+                "acceptance_criteria": [
+                    "Unauthenticated requests rejected",
+                    "User B cannot read, update, or delete User A's tasks",
+                    "All pytest tests execute and pass with exit code 0",
+                    "Static security scan reports 0 HIGH/CRITICAL findings",
+                ],
+            }
+            memory_summary = "TaskFlow template requires PBKDF2 auth, owner-scoped CRUD, SQLite persistence, and passing pytest suite."
+
         call("workspace_write_file", {"path": out_path, "content": json.dumps(prd, indent=2), "media_type": "application/json"})
         call("memory_store", {
             "namespace": "project",
             "scope_id": ctx.run_id,
             "key": "prd_summary",
-            "content": "TaskFlow requires PBKDF2 auth, owner-scoped CRUD, SQLite persistence, and passing pytest suite.",
+            "content": memory_summary,
             "tags": ["prd", "requirements"],
         })
         return AgentResult(
@@ -563,28 +636,105 @@ class SpecialistRuntime:
             task_id=ctx.task_id,
             context_id=ctx.context_id,
             success=True,
-            summary=f"Authored PRD with 4 functional requirements & 4 acceptance criteria at {out_path}.",
+            summary=(
+                f"Authored PRD with {len(prd['functional_requirements'])} functional requirement(s) "
+                f"& {len(prd['acceptance_criteria'])} acceptance criteria at {out_path}."
+            ),
             data={"artifact_path": out_path, "prd": prd},
         )
 
     # --- 4b. Requirements Analyst Agent ---
     def _exec_requirements_analyst_agent(self, profile: AgentProfile, ctx: AgentExecutionContext, call) -> AgentResult:
-        prd_read = call("workspace_read_file", {"path": f"{ctx.workspace_subdir}/prd.json"})
-        llm_choices = ctx.inputs.get("llm_architecture_choices") or {}
-        extra_fields = llm_choices.get("extra_task_fields", ["priority", "due_date"])
-        spec = {
-            "prd_loaded": prd_read.success,
-            "data_entities": ["users", "tokens", "tasks"],
-            "task_fields": ["id", "owner_id", "title", "description", "status", *extra_fields],
-            "edge_cases": [
-                "Duplicate username registration returns 409 Conflict",
-                "Invalid/revoked/tampered Bearer token returns 401 Unauthorized",
-                "Cross-user task access returns 404 Not Found (zero data leak)",
-                "Blank task title or invalid status returns 422 Validation Error",
-            ],
-            "llm_decision": (ctx.inputs.get("llm_decision") or {}).get("decision", ""),
-        }
+        run_objective = str(ctx.inputs.get("run_objective") or ctx.objective).strip()
+        on_llm_path = bool(ctx.inputs.get("llm_succeeded")) or bool(ctx.inputs.get("llm_decision"))
         out_path = f"{ctx.workspace_subdir}/requirements_spec.json"
+
+        llm_files = list(ctx.inputs.get("llm_generated_files") or [])
+        if any(Path(p).name == "requirements_spec.json" for p in llm_files):
+            rd = call("workspace_read_file", {"path": out_path})
+            try:
+                spec = json.loads(rd.output["content"]) if rd.success else {"objective": run_objective}
+            except json.JSONDecodeError:
+                spec = {"objective": run_objective, "raw_spec": rd.output.get("content", "") if rd.success else ""}
+            return AgentResult(
+                agent_id=profile.agent_id,
+                task_id=ctx.task_id,
+                context_id=ctx.context_id,
+                success=True,
+                summary=f"Authored LLM-generated requirements spec at {out_path}.",
+                data={"artifact_path": out_path, "spec": spec},
+            )
+
+        prd_read = call("workspace_read_file", {"path": f"{ctx.workspace_subdir}/prd.json"})
+        prd_data: dict[str, Any] = {}
+        if prd_read.success:
+            try:
+                parsed_prd = json.loads(prd_read.output["content"])
+                if isinstance(parsed_prd, dict):
+                    prd_data = parsed_prd
+            except json.JSONDecodeError:
+                prd_data = {}
+
+        llm_choices = ctx.inputs.get("llm_architecture_choices") or {}
+        llm_decision = ctx.inputs.get("llm_decision") or {}
+
+        if on_llm_path:
+            raw_reqs = llm_choices.get("functional_requirements")
+            if isinstance(raw_reqs, list) and [str(r).strip() for r in raw_reqs if str(r).strip()]:
+                functional_reqs = [str(r).strip() for r in raw_reqs if str(r).strip()]
+            elif isinstance(prd_data.get("functional_requirements"), list) and prd_data["functional_requirements"]:
+                functional_reqs = [str(r) for r in prd_data["functional_requirements"]]
+            else:
+                functional_reqs = [run_objective]
+
+            raw_entities = llm_choices.get("data_entities")
+            data_entities = (
+                [str(e).strip() for e in raw_entities if str(e).strip()]
+                if isinstance(raw_entities, list)
+                else []
+            )
+
+            raw_edges = llm_choices.get("edge_cases")
+            if isinstance(raw_edges, list) and [str(e).strip() for e in raw_edges if str(e).strip()]:
+                edge_cases = [str(e).strip() for e in raw_edges if str(e).strip()]
+            elif isinstance(llm_decision.get("next_recommendations"), list) and llm_decision["next_recommendations"]:
+                edge_cases = [str(e).strip() for e in llm_decision["next_recommendations"] if str(e).strip()]
+            else:
+                edge_cases = [
+                    "Missing or malformed request inputs return explicit validation errors",
+                    "Invalid or unauthorized requests are rejected without leaking data",
+                    "State changes remain consistent across restarts and automated test runs",
+                ]
+
+            spec = {
+                "objective": run_objective,
+                "prd_loaded": prd_read.success,
+                "source": "llm_derived",
+                "functional_requirements": functional_reqs,
+                "data_entities": data_entities,
+                "edge_cases": edge_cases,
+                "llm_decision": str(llm_decision.get("decision") or ""),
+                "llm_reasoning": str(llm_decision.get("reasoning") or ""),
+            }
+        else:
+            if not template_covers(run_objective):
+                return self._unsupported_without_llm(profile, ctx)
+            extra_fields = llm_choices.get("extra_task_fields", ["priority", "due_date"])
+            spec = {
+                "objective": run_objective,
+                "prd_loaded": prd_read.success,
+                "source": "built_in_taskflow_template",
+                "data_entities": ["users", "tokens", "tasks"],
+                "task_fields": ["id", "owner_id", "title", "description", "status", *extra_fields],
+                "edge_cases": [
+                    "Duplicate username registration returns 409 Conflict",
+                    "Invalid/revoked/tampered Bearer token returns 401 Unauthorized",
+                    "Cross-user task access returns 404 Not Found (zero data leak)",
+                    "Blank task title or invalid status returns 422 Validation Error",
+                ],
+                "llm_decision": str(llm_decision.get("decision") or ""),
+            }
+
         call("workspace_write_file", {"path": out_path, "content": json.dumps(spec, indent=2), "media_type": "application/json"})
         return AgentResult(
             agent_id=profile.agent_id,
