@@ -4,7 +4,22 @@
 
 AI-OS is a local-first, security-hardened multi-agent orchestration and agency platform built on Python, FastAPI, SQLite (WAL mode), and local Ollama inference.
 
-Instead of asking *"Which agent should I use?"*, the user submits an objective — and AI-OS classifies intent safely, validates security policy, builds a dependency-aware DAG plan across specialist agents, executes real sandboxed tools, runs an independent reviewer-and-correction loop, persists durable state, and delivers verified artifacts.
+Instead of asking *"Which agent should I use?"*, the user submits an objective — and AI-OS classifies intent safely, validates security policy, builds a dependency-aware DAG plan across specialist agents, executes application-contained local tools (workspace jail + command allowlists — **not** an OS-level sandbox), runs an independent reviewer-and-correction loop, persists durable state, and delivers verified artifacts.
+
+---
+
+## Scope & Honesty: Template-Based vs. LLM-Generated Behavior
+
+- **Template-based / built-in sample behavior (no live LLM required):**
+  - Without a working LLM, `software_engineering` runs only cover the built-in **TaskFlow** task-management starter template (matched via explicit task-management keywords in `template_covers()`). Any other objective (e.g., a veterinary appointment system) ends in `FAILED` with an explicit unsupported reason and zero generated files.
+  - Without a user-supplied JSON `evidence_file` containing a `"competitors"` list, `research_agent` outputs a built-in hardcoded competitor list explicitly labeled as sample data (`is_sample_data: true`, `data_source: "built_in_sample_data"`, plus notices in `pricing_comparison.json` and `final_report.md`).
+  - Demo review-loop options (`inject_defect_for_review_loop`, `simulate_incomplete_first_draft`) are **off (`False`) by default** and only trigger when explicitly opted in.
+  - Data analysis (`data_analyst_agent`), static AST security scanning, API contract verification, SQLite persistence, auth/RBAC, SSRF checks, and job queue recovery execute real deterministic Python/SQLite/Node tools without an LLM.
+- **LLM-generated behavior (requires a working LLM):**
+  - With a working local Ollama server (or optional cloud chat fallback on `/chat`), `AgencyManager` requests dynamic DAG plans, `product_manager_agent` and `requirements_analyst_agent` derive `prd.json` and `requirements_spec.json` from the user's objective and model output (never hardcoded TaskFlow requirements), and coding specialists persist model-generated project files inside the owner's workspace.
+  - Automated CI tests verify LLM causal wiring using explicit `test_double` backends (`test_causal_llm_agency_acceptance.py`, `test_p3_p4_evolution.py`, `test_honest_behavior.py`); live Ollama inference requires a local Ollama runtime and is **not** executed in GitHub Actions CI.
+- **No OS-level sandbox:**
+  - There is **no Docker/container or OS-level VM sandbox**. Containment is application-level only (owner-partitioned workspace jail, command allowlists, Windows JobObject resource caps, SSRF filtering, Python AST static scanning, and approval gates). Do **not** run untrusted or model-generated code on a shared or public host.
 
 ---
 
@@ -16,7 +31,7 @@ Every subsystem is labeled strictly according to verified execution evidence:
 | --- | --- | --- |
 | Gateway REST API, Auth, Scopes & Rate Limiting | **IMPLEMENTED AND VERIFIED** | All protected routes verified (`test_routing_and_auth.py`, `test_security_regressions.py`) |
 | Multilingual Intent Engine (EN + AR + Adversarial) | **IMPLEMENTED AND VERIFIED** | 51/51 labelled evaluation dataset passed (`0%` unsafe fallback) |
-| 14-Specialist Multi-Agent Agency Engine (`POST /agency/run`) | **IMPLEMENTED AND VERIFIED** | Parallel DAG execution, inter-agent artifact handoffs, independent reviewer-and-correction loop, cancellation (`POST /agency/runs/{id}/cancel`), and mid-run checkpoints |
+| 14-Specialist Multi-Agent Agency Engine (`POST /agency/run`) | **IMPLEMENTED AND VERIFIED** | Parallel DAG execution, inter-agent artifact handoffs, independent reviewer-and-correction loop, cancellation (`POST /agency/runs/{id}/cancel`), mid-run checkpoints, honest failure on uncovered non-LLM objectives, objective-derived LLM PRD/requirements, and sample-data research labeling (`test_agency_e2e_acceptance.py`, `test_causal_llm_agency_acceptance.py`, `test_p3_p4_evolution.py`, `test_honest_behavior.py`) |
 | Unified Intelligence Layer (`/capabilities`, `/decisions`) | **IMPLEMENTED AND VERIFIED** | Unified 34-entity CapabilityRegistry, auditable Hybrid DecisionEngine (SQLite `decision_records`), and standalone 3-tier VerificationEngine |
 | Real Local Tool Suite (`POST /tools/local/{tool}/execute`) | **IMPLEMENTED AND VERIFIED** | 15 owner-isolated local tools: file I/O, CSV validation/statistics, SVG charts, allowlisted `pytest`/`unittest`/`py_compile`, Python AST security scanner, workspace SQLite, lexical memory, SSRF-checked fetch, JS syntax & API contract validators |
 | Centralized Model Scheduler (`GET /model/scheduler`) | **IMPLEMENTED AND VERIFIED** | Single shared bounded-concurrency queue (`max=1` default for 16 GB RAM / 2 GB VRAM) across direct chat & specialists, with tiered local model support (`fast` / `reasoning`) |
@@ -30,7 +45,7 @@ Every subsystem is labeled strictly according to verified execution evidence:
 | Circuit Breakers, Metrics (`/metrics`) & Trace Spans | **IMPLEMENTED AND VERIFIED** | `CLOSED` → `OPEN` → `HALF_OPEN`, safe capability fallback, JSON & Prometheus exposition |
 | Operations Dashboard (`/ui`) & Agency Studio | **IMPLEMENTED AND VERIFIED** | Live browser QA on `https://ai-os-gils.vercel.app/` (`1280x800` & `390x844`): `0` console errors, `0` unauthenticated `401` bursts, XSS-safe error banner, live `/ready` Sandbox/LLM status badges, ARIA `tablist`/`tab` accessibility, and `node --check` clean |
 | Cloud LLM Fallback (Gemini / OpenAI-Compatible) & Local Ollama | **IMPLEMENTED AND VERIFIED (MOCK/UNIT)** | Local Ollama (`OLLAMA_BASE_URL`) by default; optional cloud chat on Vercel via `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `AI_OS_LLM_API_KEY` (`test_ui_and_cloud_llm_reliability.py`) |
-| OS Container Sandboxing (Docker) | **NOT IMPLEMENTED** | Unrestricted host shell execution remains **disabled by default**; workspace jail, Windows JobObject caps, `ProcessTracker`, and command allowlists provide application-level containment |
+| OS Container / VM Sandboxing (Docker) | **NOT IMPLEMENTED** | **There is no OS-level sandbox.** Unrestricted host shell execution remains **disabled by default**; workspace jail, Windows JobObject caps, `ProcessTracker`, and command allowlists provide application-level containment only |
 
 ---
 
@@ -52,18 +67,18 @@ AI-OS follows an **independent-oracle QA methodology** (not just HTTP `200` or b
 
 | Test Type | What Is Verified | Test Suite / Evidence | Result |
 | --- | --- | --- | --- |
-| **Real User E2E (Live & Isolated)** | Live public dashboard load, readiness badges, 8 tabs, empty/invalid/XSS auth handling on `https://ai-os-gils.vercel.app/`; full authenticated lifecycle (sessions, tasks, approvals, workflows, desktop E-Stop) offline | Live Chromium QA + `test_agency_e2e_acceptance.py`, `test_taskflow_app_creation_acceptance.py` | **PASS** *(live authenticated cloud chat activates once Vercel env keys are set)* |
-| **Functional** | Every tab, button, form, disconnected guard (0 `401` leaks), error banner, and workflow state transition | `test_ui_and_cloud_llm_reliability.py`, `test_phase4_workflow_app_manager.py` | **PASS** |
+| **Real User E2E (Live & Isolated)** | Live public dashboard load, readiness badges, 8 tabs, empty/invalid/XSS auth handling on `https://ai-os-gils.vercel.app/`; full authenticated lifecycle (sessions, tasks, approvals, workflows, desktop E-Stop) offline | Live Chromium QA *(prior deployment check)* + `test_agency_e2e_acceptance.py`, `test_honest_behavior.py` | **PASS** *(live authenticated cloud chat activates once Vercel env keys are set)* |
+| **Functional** | Every tab, button, form, disconnected guard (0 `401` leaks), error banner, honest defaults/failure modes, and workflow state transition | `test_ui_and_cloud_llm_reliability.py`, `test_phase4_workflow_app_manager.py`, `test_honest_behavior.py` | **PASS** |
 | **Business Logic & Math Oracles** | CSV statistics (`mean`, `median`, `stdev`, `sum`, duplicates, missing values, Pearson `r=1.0`) checked against independent Python `statistics` oracle; SVG XSS escaping; EN/AR/boundary intent dataset | `test_qa_independent_verification.py`, `test_batch3_intent_and_models.py` | **PASS** |
 | **Data Integrity & Deduplication** | Fresh `Database` reconnect persistence (simulating restart/reload), 12-thread concurrent idempotent job enqueue (strictly 1 DB row), concurrent approval race (strictly 1 winner), backup/restore round-trip | `test_qa_independent_verification.py`, `test_batch1_reliability_and_approvals.py` | **PASS** |
 | **API & Integration** | All FastAPI endpoints (`/health`, `/ready`, `/chat`, `/tasks`, `/jobs`, `/workflows/*`, `/evaluations`, `/desktop/*`), W3C `traceparent`, service registry/dispatcher/circuit breakers, offline connector mocks | `test_routing_and_auth.py`, `test_trace_architecture.py`, `test_phase2_safe_web_research.py` | **PASS** |
 | **AI Quality & Reproducibility** | Separation of technical `execution_status` from AI & Agent quality, fabricated citation/hallucination rejection, deterministic reproducibility across repeated runs, fixed-benchmark fair comparison | `test_ai_and_agent_quality_evaluation.py`, `test_qa_independent_verification.py` | **PASS** |
 | **Database & Schema Migrations** | Versioned migrations `v1 -> v10` on isolated temp DB copies, foreign-key `ON DELETE CASCADE`, `BEGIN IMMEDIATE` write safety, strict cross-owner isolation (`OwnershipError`) | `test_desktop_visual_control.py`, `test_batch4_memory_and_fts5.py`, `test_memory_isolation.py` | **PASS** |
-| **Security & Static AST Audit** | SQL injection in FTS5/memory, XSS payloads, SSRF (`127.0.0.1`, `[::1]`, `::ffff:127.0.0.1`, `169.254.169.254`, hex/decimal/octal IPs, redirects), workspace jail, allowlisted commands, 18 opt-in desktop permissions, zero `eval`/`exec`/`shell=True` in `gateway/app` | `test_hardened_scoped_access.py`, `test_security_boundaries.py`, `test_security_regressions.py`, `test_execution_security.py`, `test_qa_independent_verification.py` | **PASS** |
+| **Security & Static AST Audit** | SQL injection in FTS5/memory, XSS payloads, SSRF (`127.0.0.1`, `[::1]`, `::ffff:127.0.0.1`, `169.254.169.254`, hex/decimal/octal IPs, redirects), workspace jail, allowlisted commands, 18 opt-in desktop permissions, zero `eval`/`exec`/`shell=True` in `gateway/app` | `test_hardened_scoped_access.py`, `test_security_regressions.py`, `test_execution_security.py`, `test_qa_independent_verification.py` | **PASS** |
 | **Performance (Load / Stress / Spike)** | 200-op parallel `Auth + IntentEngine` burst (`p95 < 25ms`, `p99 < 60ms`), 40 concurrent SQLite WAL read/write ops (0 lock failures), Desktop E-Stop latency across 10 sessions (`max < 100ms`) | `test_qa_independent_verification.py`, `test_desktop_visual_control.py` | **PASS** *(external k6/Locust/Lighthouse cloud load tests not run locally)* |
 | **UI/UX & Accessibility (A11y)** | Zero console errors, zero `alert()` popups, ARIA `tablist`/`tab`/`aria-selected`/`aria-label`, symmetric `4x2` tab grid, privacy shield on desktop screenshots, permanent `توقف كل التحكم` E-Stop button | Live Chromium QA + `test_ui_and_cloud_llm_reliability.py` | **PASS** |
 | **Responsive & Compatibility** | Desktop (`1280x800`) and Mobile (`390x844`) layout verified in Chromium with zero horizontal overflow and natural mobile scrolling | Live Chromium QA | **PASS (Chromium)** *(Firefox/Edge require multi-browser Playwright CI)* |
-| **Full Regression Suite** | End-to-end re-execution after every fix across Gateway, TaskFlow, OpenHands, JS syntax, Python bytecode, and architectural checks | Local + GitHub Actions CI (`ubuntu` & `windows`, Python `3.11` & `3.12`) | **164/164 Gateway + 8/8 TaskFlow + 3/3 OpenHands + 4/4 `verify_system.py` PASSED (`0` errors)** |
+| **Full Regression Suite** | End-to-end re-execution across Gateway, TaskFlow reference project, OpenHands, JS syntax, Python bytecode, and architectural checks | Local + GitHub Actions CI (`ubuntu` & `windows`, Python `3.11` & `3.12`) | **177/177 Gateway + 8/8 TaskFlow reference + 3/3 OpenHands + 4/4 `verify_system.py` PASSED (`0` errors)** |
 
 ---
 
@@ -71,18 +86,18 @@ AI-OS follows an **independent-oracle QA methodology** (not just HTTP `200` or b
 
 AI-OS provides 14 distinct specialist agents with independent execution contexts, explicit tool allowlists, and shared bounded model scheduling:
 
-1. `research_agent` — Market & competitor evidence gathering
+1. `research_agent` — Market & competitor evidence loading (uses user-supplied JSON `evidence_file` when provided; otherwise outputs clearly labeled hardcoded sample data)
 2. `technical_research_agent` — Technical feasibility & hardware constraints
-3. `product_manager_agent` — Structured PRD & acceptance criteria
-4. `requirements_analyst_agent` — Testable functional specs, data constraints, & edge cases
-5. `business_analyst_agent` — Pricing comparison & business modeling
+3. `product_manager_agent` — Objective-derived PRD & acceptance criteria on the LLM path (TaskFlow starter template only when running deterministic TaskFlow mode)
+4. `requirements_analyst_agent` — Objective-derived testable specs & edge cases on the LLM path (TaskFlow template only in deterministic TaskFlow mode)
+5. `business_analyst_agent` — Pricing comparison & business modeling (propagates sample-data labeling from upstream research)
 6. `software_architect_agent` — Modular architecture, SQLite schema, & API contracts
-7. `backend_developer_agent` — Authenticated SQLite CRUD backend coding & defect repair
-8. `frontend_developer_agent` — HTML/JS UI implementation
+7. `backend_developer_agent` — LLM-generated custom backend code (or TaskFlow starter template only for TaskFlow objectives)
+8. `frontend_developer_agent` — LLM-generated HTML/JS UI (or TaskFlow starter UI only for TaskFlow objectives)
 9. `integration_engineer_agent` — Frontend/backend API contract & JS syntax verification
 10. `ai_engineer_agent` — Local LLM & inference budget specification
 11. `data_analyst_agent` — CSV validation, reproducible statistics, correlations, & SVG visualizations
-12. `qa_engineer_agent` — Automated `pytest` authoring & real sandbox test execution
+12. `qa_engineer_agent` — Automated `pytest` authoring & allowlisted subprocess test execution (application-level containment, no OS sandbox)
 13. `security_reviewer_agent` — Independent Python AST static security scanning & deliverable review
 14. `technical_writer_agent` — Consolidated Markdown deliverable report authoring
 
@@ -90,7 +105,7 @@ AI-OS provides 14 distinct specialist agents with independent execution contexts
 
 ## Windows Installation, Startup & Shutdown
 
-Prerequisites: Windows 10/11, Python 3.11+, Node.js 24+, Ollama (`ollama pull qwen3:8b`).
+Prerequisites: Windows 10/11, Python 3.11+, Node.js 22+, Ollama (`ollama pull qwen3:8b`).
 
 ```powershell
 # 1. Setup virtual environment and install dependencies
