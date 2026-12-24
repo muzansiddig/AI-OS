@@ -14,9 +14,11 @@ from typing import Any, Callable, Literal
 from app.agency.schemas import parse_and_validate_manager_plan
 from app.agency.specialists import (
     SPECIALIST_PROFILES,
+    UNSUPPORTED_WITHOUT_LLM,
     AgentExecutionContext,
     AgentResult,
     SpecialistRuntime,
+    template_covers,
 )
 from app.artifacts.manager import ArtifactManager, artifacts as default_artifacts
 from app.intelligence.decision_engine import DecisionEngine
@@ -380,9 +382,11 @@ class AgencyManager:
         plan_source = "deterministic_fallback"
 
         # Phase 2: Pre-flight Ollama verification when live LLM is enabled
+        llm_ready = False
         if self.runtime.use_live_ollama:
             preflight = self._scheduler.preflight_check(run_inference_probe=False, timeout=2.0)
             trace_events.append({"event": "ollama_preflight", **preflight.to_dict()})
+            llm_ready = bool(preflight.ready_for_llm)
             if not preflight.ready_for_llm and not allow_deterministic_fallback:
                 err_msg = (
                     f"Ollama preflight failed ({preflight.error}). "
@@ -419,6 +423,41 @@ class AgencyManager:
                 nodes = self.build_agency_plan(objective=objective, agency_type=resolved_type, options=options)
         else:
             nodes = self.build_agency_plan(objective=objective, agency_type=resolved_type, options=options)
+
+        # Honest fail-closed guard: never emit TaskFlow template code for unrelated objectives without a working LLM.
+        if resolved_type == "software_engineering" and not llm_ready and not template_covers(objective):
+            trace_events.append(
+                {
+                    "event": "unsupported_without_llm",
+                    "agency_type": resolved_type,
+                    "reason": UNSUPPORTED_WITHOUT_LLM,
+                }
+            )
+            self._persist_run(
+                run_id=run_id,
+                owner_id=principal.owner_id,
+                session_id=sid,
+                objective=objective,
+                agency_type=resolved_type,
+                state="FAILED",
+                plan=[],
+                trace=trace_events,
+                artifacts=[],
+                final_report="",
+                error=UNSUPPORTED_WITHOUT_LLM,
+            )
+            self._db.record_audit(
+                event_type="agency_run",
+                outcome="failed",
+                owner_id=principal.owner_id,
+                request_id=run_id,
+                resource=resolved_type,
+                details={"reason": "unsupported_without_llm"},
+            )
+            return self.get_run(principal.owner_id, run_id)  # type: ignore[return-value]
+
+        for node in nodes:
+            node.inputs["run_objective"] = objective
 
         trace_events.append({"event": "plan_finalized", "plan_source": plan_source, "task_count": len(nodes)})
         owner_slug = normalize_owner_id(principal.owner_id)

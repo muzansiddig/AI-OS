@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import uuid
@@ -200,6 +201,25 @@ SPECIALIST_PROFILES: dict[str, AgentProfile] = {
 }
 
 
+UNSUPPORTED_WITHOUT_LLM = (
+    "Unsupported objective without a working LLM: the built-in deterministic software_engineering "
+    "template only covers a task-management (TaskFlow) application. Configure a working LLM or "
+    "submit a task-management objective; no TaskFlow code was generated."
+)
+
+_TASKFLOW_TEMPLATE_RE = re.compile(
+    r"\btask[\s-]?(?:flow|manager|management|tracker|list|board|app|application|project)\b"
+    r"|\bto-?do(?:\s+(?:app|list|manager|application))?\b"
+    r"|إدارة\s+المهام|تطبيق\s+مهام",
+    re.IGNORECASE,
+)
+
+
+def template_covers(objective: str) -> bool:
+    """Return True only when the built-in deterministic TaskFlow template covers the user objective."""
+    return bool(_TASKFLOW_TEMPLATE_RE.search(objective or ""))
+
+
 class SpecialistRuntime:
     """Executes genuinely distinct logic and tool chains for each of the 12 specialist agents."""
 
@@ -379,6 +399,16 @@ class SpecialistRuntime:
         )
         parsed = parse_agent_decision(inf.content) if inf.success else None
         return (inf.content if inf.success else ""), inf.to_telemetry(), parsed
+
+    def _unsupported_without_llm(self, profile: AgentProfile, ctx: AgentExecutionContext) -> AgentResult:
+        return AgentResult(
+            agent_id=profile.agent_id,
+            task_id=ctx.task_id,
+            context_id=ctx.context_id,
+            success=False,
+            summary=UNSUPPORTED_WITHOUT_LLM,
+            error=UNSUPPORTED_WITHOUT_LLM,
+        )
 
     # --- 1. Research Agent ---
     def _exec_research_agent(self, profile: AgentProfile, ctx: AgentExecutionContext, call) -> AgentResult:
@@ -663,6 +693,10 @@ class SpecialistRuntime:
                     "addressed_feedback": list(ctx.reviewer_feedback),
                 },
             )
+
+        run_objective = str(ctx.inputs.get("run_objective") or ctx.objective)
+        if not template_covers(run_objective):
+            return self._unsupported_without_llm(profile, ctx)
 
         # Fallback: read Architect's architecture.json and emit deterministic TaskFlow template
         arch_read = call("workspace_read_file", {"path": f"{ctx.workspace_subdir}/architecture.json"})
@@ -950,6 +984,10 @@ def delete_task(task_id: int, tok: str = Depends(_token)):
                 summary=f"Authored {len(llm_files)} LLM-generated frontend file(s) (rev {ctx.revision}).",
                 data={"generated_files": llm_files, "code_source": "llm_generated", "revision": ctx.revision},
             )
+
+        run_objective = str(ctx.inputs.get("run_objective") or ctx.objective)
+        if not template_covers(run_objective):
+            return self._unsupported_without_llm(profile, ctx)
 
         arch_read = call("workspace_read_file", {"path": f"{ctx.workspace_subdir}/architecture.json"})
         arch_data = json.loads(arch_read.output["content"]) if arch_read.success else {}
