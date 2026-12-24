@@ -184,3 +184,67 @@ def test_llm_path_derives_prd_and_requirements_from_objective_without_taskflow(t
     assert stored and all("TaskFlow" not in item["content"] for item in stored)
 
 
+def test_research_agent_labels_hardcoded_competitors_as_sample_data(tmp_path: Path):
+    """Built-in research competitors and derived pricing/report must be explicitly labeled as sample data."""
+    mgr, alice = _make_isolated_manager(tmp_path, use_live_ollama=False)
+    run = mgr.run_agency(
+        principal=alice,
+        objective="Research the local productivity software market",
+        agency_type="research",
+    )
+    assert run["state"] == "COMPLETED", f"Unexpected error: {run['error']}"
+    proj_dir = tmp_path / "ws" / "owners" / "alice" / "projects" / run["run_id"]
+
+    mr = json.loads((proj_dir / "market_research.json").read_text(encoding="utf-8"))
+    assert mr["data_source"] == "built_in_sample_data"
+    assert mr["is_sample_data"] is True
+    assert "SAMPLE DATA ONLY" in (mr["sample_data_notice"] or "")
+    assert all(c.get("is_sample_data") is True for c in mr["competitors"])
+
+    pricing = json.loads((proj_dir / "pricing_comparison.json").read_text(encoding="utf-8"))
+    assert pricing["data_source"] == "built_in_sample_data"
+    assert pricing["is_sample_data"] is True
+
+    assert "hardcoded sample data" in run["final_report"].lower()
+
+
+def test_research_agent_uses_user_supplied_json_evidence_file(tmp_path: Path):
+    """When a user supplies a structured JSON evidence_file, research_agent uses it instead of sample data."""
+    mgr, alice = _make_isolated_manager(tmp_path, use_live_ollama=False)
+    ev_dir = tmp_path / "ws" / "uploads"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    (ev_dir / "vet_competitors.json").write_text(
+        json.dumps(
+            {
+                "competitors": [
+                    {"name": "VetCloud A", "pricing_usd_month": 49},
+                    {"name": "ClinicSoft B", "pricing_usd_month": 79},
+                    {"name": "PetDesk C", "pricing_usd_month": 99},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    run = mgr.run_agency(
+        principal=alice,
+        objective="Research veterinary clinic software pricing",
+        agency_type="research",
+        options={"evidence_file": "uploads/vet_competitors.json"},
+    )
+    assert run["state"] == "COMPLETED", f"Unexpected error: {run['error']}"
+    proj_dir = tmp_path / "ws" / "owners" / "alice" / "projects" / run["run_id"]
+
+    mr = json.loads((proj_dir / "market_research.json").read_text(encoding="utf-8"))
+    assert mr["data_source"] == "user_evidence_file"
+    assert mr["is_sample_data"] is False
+    assert [c["name"] for c in mr["competitors"]] == ["VetCloud A", "ClinicSoft B", "PetDesk C"]
+
+    pricing = json.loads((proj_dir / "pricing_comparison.json").read_text(encoding="utf-8"))
+    assert pricing["data_source"] == "user_evidence_file"
+    assert pricing["is_sample_data"] is False
+    assert pricing["min_price_usd"] == 49.0
+    assert pricing["max_price_usd"] == 99.0
+
+
+

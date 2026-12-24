@@ -414,29 +414,58 @@ class SpecialistRuntime:
 
     # --- 1. Research Agent ---
     def _exec_research_agent(self, profile: AgentProfile, ctx: AgentExecutionContext, call) -> AgentResult:
-        # Read optional supplied market notes or synthesize structured competitor research
+        # Read optional user-supplied evidence file; otherwise clearly label built-in placeholder data as sample data.
         evidence_path = ctx.inputs.get("evidence_file")
         extra_notes = ""
+        supplied_competitors: list[dict[str, Any]] = []
         if evidence_path:
             rd = call("workspace_read_file", {"path": evidence_path})
             if rd.success:
                 extra_notes = rd.output.get("content", "")
+                try:
+                    parsed_ev = json.loads(extra_notes)
+                    if isinstance(parsed_ev, dict) and isinstance(parsed_ev.get("competitors"), list):
+                        supplied_competitors = [c for c in parsed_ev["competitors"] if isinstance(c, dict)]
+                except json.JSONDecodeError:
+                    supplied_competitors = []
 
-        competitors = [
-            {"name": "Notion AI", "segment": "Workspace & Docs", "pricing_usd_month": 10, "local_first": False, "strength": "Unified docs + wiki", "gap": "Cloud-only, limited autonomous execution"},
-            {"name": "Linear + AI", "segment": "Engineering PM", "pricing_usd_month": 14, "local_first": False, "strength": "Fast issue workflows", "gap": "Narrow domain, no multi-agent tool sandbox"},
-            {"name": "Microsoft 365 Copilot", "segment": "Enterprise Suite", "pricing_usd_month": 30, "local_first": False, "strength": "Deep Office integration", "gap": "High seat cost, enterprise lock-in"},
-            {"name": "ClickUp Brain", "segment": "Task & PM Suite", "pricing_usd_month": 12, "local_first": False, "strength": "Broad PM feature set", "gap": "Complex UX, cloud-only inference"},
-            {"name": "AI-OS Local SaaS Opportunity", "segment": "Privacy-First Local Productivity", "pricing_usd_month": 19, "local_first": True, "strength": "Zero cloud data leakage, auditable approvals", "gap": "Requires local hardware optimization"},
-        ]
+        is_sample_data = len(supplied_competitors) == 0
+        if not is_sample_data:
+            competitors = supplied_competitors
+            data_source = "user_evidence_file"
+            sample_notice = None
+        else:
+            data_source = "built_in_sample_data"
+            sample_notice = (
+                "SAMPLE DATA ONLY: competitor names and prices below are hardcoded illustrative "
+                "placeholders, not live or verified market research. Supply a JSON evidence_file "
+                "with a 'competitors' list for real market data."
+            )
+            competitors = [
+                {"name": "Notion AI", "segment": "Workspace & Docs", "pricing_usd_month": 10, "local_first": False, "strength": "Unified docs + wiki", "gap": "Cloud-only, limited autonomous execution", "is_sample_data": True},
+                {"name": "Linear + AI", "segment": "Engineering PM", "pricing_usd_month": 14, "local_first": False, "strength": "Fast issue workflows", "gap": "Narrow domain, no multi-agent tool sandbox", "is_sample_data": True},
+                {"name": "Microsoft 365 Copilot", "segment": "Enterprise Suite", "pricing_usd_month": 30, "local_first": False, "strength": "Deep Office integration", "gap": "High seat cost, enterprise lock-in", "is_sample_data": True},
+                {"name": "ClickUp Brain", "segment": "Task & PM Suite", "pricing_usd_month": 12, "local_first": False, "strength": "Broad PM feature set", "gap": "Complex UX, cloud-only inference", "is_sample_data": True},
+                {"name": "AI-OS Local SaaS Opportunity", "segment": "Privacy-First Local Productivity", "pricing_usd_month": 19, "local_first": True, "strength": "Zero cloud data leakage, auditable approvals", "gap": "Requires local hardware optimization", "is_sample_data": True},
+            ]
+
         # Honor reviewer feedback on revision rounds!
         sections_added = []
         if ctx.reviewer_feedback:
             sections_added = ["methodology_and_limitations", "customer_switching_risks"]
 
+        methodology_text = (
+            f"Loaded structured competitor evidence from user-supplied file '{evidence_path}'."
+            if not is_sample_data
+            else "Built-in hardcoded SAMPLE competitor dataset (illustrative placeholders only, not live web research or verified pricing); supply evidence_file for real analysis."
+        )
         payload = {
             "objective": ctx.objective,
             "revision": ctx.revision,
+            "data_source": data_source,
+            "is_sample_data": is_sample_data,
+            "sample_data_notice": sample_notice,
+            "evidence_file": evidence_path if evidence_path else None,
             "competitors": competitors,
             "user_pain_points": [
                 "Per-seat cloud AI subscription fatigue ($20-$30/user/month)",
@@ -445,7 +474,7 @@ class SpecialistRuntime:
             ],
             "external_evidence_excerpt": extra_notes[:500],
             "methodology_and_limitations": (
-                "Structured local market synthesis; live web pricing crawl requires outbound network access."
+                methodology_text
                 if (ctx.revision > 0 or not ctx.inputs.get("simulate_incomplete_first_draft"))
                 else ""
             ),
@@ -457,20 +486,30 @@ class SpecialistRuntime:
         }
         out_path = f"{ctx.workspace_subdir}/market_research.json"
         call("workspace_write_file", {"path": out_path, "content": json.dumps(payload, indent=2), "media_type": "application/json"})
+        memory_note = (
+            f"Loaded {len(competitors)} user-supplied competitor entries from {evidence_path}."
+            if not is_sample_data
+            else f"Built-in SAMPLE competitor dataset ({len(competitors)} illustrative entries; placeholder pricing, not live research)."
+        )
         call("memory_store", {
             "namespace": "project",
             "scope_id": ctx.run_id,
             "key": "market_research_findings",
-            "content": f"Identified {len(competitors)} productivity SaaS competitors; pricing $10-$30/mo; local-first gap confirmed.",
-            "tags": ["research", "market", "saas"],
+            "content": memory_note,
+            "tags": ["research", "market", "sample_data" if is_sample_data else "user_evidence"],
         })
+        summary_msg = (
+            f"Compiled user-supplied competitor evidence ({len(competitors)} entries from {evidence_path}) at {out_path} (rev {ctx.revision})."
+            if not is_sample_data
+            else f"Wrote hardcoded SAMPLE competitor data, not live research ({len(competitors)} illustrative entries) at {out_path} (rev {ctx.revision})."
+        )
         return AgentResult(
             agent_id=profile.agent_id,
             task_id=ctx.task_id,
             context_id=ctx.context_id,
             success=True,
-            summary=f"Compiled competitor landscape ({len(competitors)} products) at {out_path} (rev {ctx.revision}).",
-            data={"artifact_path": out_path, "competitor_count": len(competitors), "payload": payload},
+            summary=summary_msg,
+            data={"artifact_path": out_path, "competitor_count": len(competitors), "is_sample_data": is_sample_data, "data_source": data_source, "payload": payload},
         )
 
     # --- 2. Technical Research Agent ---
@@ -507,11 +546,21 @@ class SpecialistRuntime:
         # Read upstream market research artifact when present
         upstream_path = f"{ctx.workspace_subdir}/market_research.json"
         rd = call("workspace_read_file", {"path": upstream_path})
-        competitors = json.loads(rd.output["content"]).get("competitors", []) if rd.success else []
+        upstream_doc = json.loads(rd.output["content"]) if rd.success else {}
+        competitors = upstream_doc.get("competitors", [])
+        data_source = str(upstream_doc.get("data_source") or "built_in_sample_data")
+        is_sample_data = bool(upstream_doc.get("is_sample_data", data_source == "built_in_sample_data"))
         prices = [float(c["pricing_usd_month"]) for c in competitors if "pricing_usd_month" in c]
         avg_price = round(sum(prices) / len(prices), 2) if prices else 15.0
 
         analysis = {
+            "data_source": data_source,
+            "is_sample_data": is_sample_data,
+            "sample_data_notice": (
+                "Derived from built-in hardcoded sample competitor data, not live market pricing."
+                if is_sample_data
+                else None
+            ),
             "competitor_count": len(competitors),
             "average_market_price_usd": avg_price,
             "min_price_usd": min(prices) if prices else 0.0,
@@ -524,13 +573,14 @@ class SpecialistRuntime:
         }
         out_path = f"{ctx.workspace_subdir}/pricing_comparison.json"
         call("workspace_write_file", {"path": out_path, "content": json.dumps(analysis, indent=2), "media_type": "application/json"})
+        source_label = "SAMPLE data" if is_sample_data else "user evidence"
         return AgentResult(
             agent_id=profile.agent_id,
             task_id=ctx.task_id,
             context_id=ctx.context_id,
             success=True,
-            summary=f"Built pricing comparison (avg ${avg_price}/mo across {len(competitors)} offerings) at {out_path}.",
-            data={"artifact_path": out_path, "analysis": analysis},
+            summary=f"Built pricing comparison from {source_label} (avg ${avg_price}/mo across {len(competitors)} offerings) at {out_path}.",
+            data={"artifact_path": out_path, "is_sample_data": is_sample_data, "data_source": data_source, "analysis": analysis},
         )
 
     # --- 4. Product Manager Agent ---
@@ -1502,6 +1552,7 @@ def test_auth_crud_persistence_and_owner_isolation(tmp_path: Path):
             sections.append(f"- `{rel}` ({art.get('media_type', 'text/plain')}, {art.get('size_bytes', 0)} bytes)")
 
         # Include concrete evidence excerpts from JSON summaries inside the workspace
+        has_sample_research = False
         for fname, heading in [
             ("market_research.json", "## Market & Competitor Findings"),
             ("pricing_comparison.json", "## Pricing & Business Analysis"),
@@ -1512,11 +1563,23 @@ def test_auth_crud_persistence_and_owner_isolation(tmp_path: Path):
         ]:
             rd = call("workspace_read_file", {"path": f"{ctx.workspace_subdir}/{fname}"})
             if rd.success:
+                if fname == "market_research.json":
+                    try:
+                        mr_doc = json.loads(rd.output["content"])
+                        has_sample_research = bool(mr_doc.get("is_sample_data"))
+                    except json.JSONDecodeError:
+                        pass
                 sections.append("")
                 sections.append(heading)
                 sections.append("```json")
                 sections.append(rd.output["content"][:2500])
                 sections.append("```")
+
+        if has_sample_research:
+            sections.insert(
+                1,
+                "\n> **Sample Data Notice:** Competitor names and pricing figures in this report are hardcoded sample data, not live or verified market research.",
+            )
 
         report_md = "\n".join(sections) + "\n"
         out_path = f"{ctx.workspace_subdir}/final_report.md"
