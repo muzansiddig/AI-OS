@@ -16,7 +16,7 @@ Instead of asking *"Which agent should I use?"*, the user submits an objective �
   - Demo review-loop options (`inject_defect_for_review_loop`, `simulate_incomplete_first_draft`) are **off (`False`) by default** and only trigger when explicitly opted in.
   - Data analysis (`data_analyst_agent`), static AST security scanning, API contract verification, SQLite persistence, auth/RBAC, SSRF checks, and job queue recovery execute real deterministic Python/SQLite/Node tools without an LLM.
 - **LLM-generated behavior (requires a working LLM):**
-  - With a working local Ollama server (or optional cloud chat fallback on `/chat`), `AgencyManager` requests dynamic DAG plans, `product_manager_agent` and `requirements_analyst_agent` derive `prd.json` and `requirements_spec.json` from the user's objective and model output (never hardcoded TaskFlow requirements), and coding specialists persist model-generated project files inside the owner's workspace.
+  - With a working local Ollama server (or optional cloud chat fallback on `/chat`), `AgencyManager` requests dynamic DAG plans, `product_manager_agent`, `requirements_analyst_agent`, and `software_architect_agent` derive `prd.json`, `requirements_spec.json`, and `architecture.json` from the user's objective and model output (never hardcoded TaskFlow defaults), and coding specialists persist model-generated project files inside the owner's workspace.
   - Automated CI tests verify LLM causal wiring using explicit `test_double` backends (`test_causal_llm_agency_acceptance.py`, `test_p3_p4_evolution.py`, `test_honest_behavior.py`); live Ollama inference requires a local Ollama runtime and is **not** executed in GitHub Actions CI.
 - **No OS-level sandbox:**
   - There is **no Docker/container or OS-level VM sandbox**. Containment is application-level only (owner-partitioned workspace jail, command allowlists, Windows JobObject resource caps, SSRF filtering, Python AST static scanning, and approval gates). Do **not** run untrusted or model-generated code on a shared or public host.
@@ -91,7 +91,7 @@ AI-OS provides 14 distinct specialist agents with independent execution contexts
 3. `product_manager_agent` — Objective-derived PRD & acceptance criteria on the LLM path (TaskFlow starter template only when running deterministic TaskFlow mode)
 4. `requirements_analyst_agent` — Objective-derived testable specs & edge cases on the LLM path (TaskFlow template only in deterministic TaskFlow mode)
 5. `business_analyst_agent` — Pricing comparison & business modeling (propagates sample-data labeling from upstream research)
-6. `software_architect_agent` — Modular architecture, SQLite schema, & API contracts
+6. `software_architect_agent` — Objective-derived modular architecture, SQLite schema, & API contracts on the LLM path (TaskFlow defaults only in TaskFlow template mode)
 7. `backend_developer_agent` — LLM-generated custom backend code (or TaskFlow starter template only for TaskFlow objectives)
 8. `frontend_developer_agent` — LLM-generated HTML/JS UI (or TaskFlow starter UI only for TaskFlow objectives)
 9. `integration_engineer_agent` — Frontend/backend API contract & JS syntax verification

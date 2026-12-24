@@ -797,45 +797,130 @@ class SpecialistRuntime:
 
     # --- 5. Software Architect Agent ---
     def _exec_software_architect_agent(self, profile: AgentProfile, ctx: AgentExecutionContext, call) -> AgentResult:
+        run_objective = str(ctx.inputs.get("run_objective") or ctx.objective).strip()
+        on_llm_path = bool(ctx.inputs.get("llm_succeeded")) or bool(ctx.inputs.get("llm_decision"))
+        out_path = f"{ctx.workspace_subdir}/architecture.json"
+
+        llm_files = list(ctx.inputs.get("llm_generated_files") or [])
+        if any(Path(p).name == "architecture.json" for p in llm_files):
+            rd = call("workspace_read_file", {"path": out_path})
+            try:
+                arch = json.loads(rd.output["content"]) if rd.success else {"objective": run_objective}
+            except json.JSONDecodeError:
+                arch = {"objective": run_objective, "raw_architecture": rd.output.get("content", "") if rd.success else ""}
+            return AgentResult(
+                agent_id=profile.agent_id,
+                task_id=ctx.task_id,
+                context_id=ctx.context_id,
+                success=True,
+                summary=f"Authored LLM-generated architecture at {out_path}.",
+                data={"artifact_path": out_path, "architecture": arch},
+            )
+
         prd_read = call("workspace_read_file", {"path": f"{ctx.workspace_subdir}/prd.json"})
         req_read = call("workspace_read_file", {"path": f"{ctx.workspace_subdir}/requirements_spec.json"})
-        # CAUSAL: honor validated LLM architecture_choices (e.g., api_prefix, extra_task_fields, db_name)
+        req_data: dict[str, Any] = {}
+        if req_read.success:
+            try:
+                parsed_req = json.loads(req_read.output["content"])
+                if isinstance(parsed_req, dict):
+                    req_data = parsed_req
+            except json.JSONDecodeError:
+                req_data = {}
+
+        # CAUSAL: honor validated LLM architecture_choices (e.g., api_prefix, modules, database, extra_task_fields)
         llm_choices = ctx.inputs.get("llm_architecture_choices") or {}
         api_prefix = str(llm_choices.get("api_prefix", "/api/v1")).rstrip("/")
         if not api_prefix.startswith("/api/"):
             api_prefix = "/api/v1"
-        extra_fields = llm_choices.get("extra_task_fields", ["priority", "due_date"])
-        if not isinstance(extra_fields, list):
-            extra_fields = ["priority", "due_date"]
 
-        arch = {
-            "api_prefix": api_prefix,
-            "extra_task_fields": [str(f) for f in extra_fields[:5]],
-            "modules": {
-                "backend": f"{ctx.workspace_subdir}/app/task_app.py",
-                "api": f"{ctx.workspace_subdir}/app/api.py",
-                "frontend": f"{ctx.workspace_subdir}/frontend/index.html",
-                "frontend_js": f"{ctx.workspace_subdir}/frontend/app.js",
-                "tests": f"{ctx.workspace_subdir}/tests/test_task_app.py",
-            },
-            "database": "SQLite WAL (schema_migrations, users, tokens, tasks with FK, CHECK constraints, indexes)",
-            "security_controls": [
-                "PBKDF2-HMAC-SHA256 salted password hashing (never plaintext)",
-                "Constant-time token lookup & owner_id enforcement on every CRUD operation",
-                "Strict parameterized SQL queries (zero f-string SQL interpolation)",
-            ],
-            "prd_loaded": prd_read.success,
-            "requirements_loaded": req_read.success,
-            "llm_architecture_choices": llm_choices,
-        }
-        out_path = f"{ctx.workspace_subdir}/architecture.json"
+        if not on_llm_path and not template_covers(run_objective):
+            return self._unsupported_without_llm(profile, ctx)
+
+        if on_llm_path and not template_covers(run_objective):
+            raw_modules = llm_choices.get("modules")
+            if isinstance(raw_modules, dict) and raw_modules:
+                modules = {str(k): str(v) for k, v in raw_modules.items()}
+            else:
+                modules = {
+                    "backend": f"{ctx.workspace_subdir}/app/main.py",
+                    "tests": f"{ctx.workspace_subdir}/tests/",
+                }
+
+            entities = [str(e) for e in (req_data.get("data_entities") or []) if str(e).strip()]
+            raw_db = str(llm_choices.get("database") or "").strip()
+            database_desc = raw_db or (
+                f"SQLite WAL (entities: {', '.join(entities)})"
+                if entities
+                else "SQLite WAL (schema derived from objective requirements)"
+            )
+
+            raw_controls = llm_choices.get("security_controls")
+            if isinstance(raw_controls, list) and [str(c).strip() for c in raw_controls if str(c).strip()]:
+                security_controls = [str(c).strip() for c in raw_controls if str(c).strip()]
+            else:
+                security_controls = [
+                    "Strict input validation at API boundaries",
+                    "Parameterized SQL queries (zero f-string SQL interpolation)",
+                    "Static AST security verification before approval",
+                ]
+
+            arch = {
+                "objective": run_objective,
+                "source": "llm_derived",
+                "api_prefix": api_prefix,
+                "modules": modules,
+                "database": database_desc,
+                "security_controls": security_controls,
+                "prd_loaded": prd_read.success,
+                "requirements_loaded": req_read.success,
+                "llm_architecture_choices": llm_choices,
+            }
+            summary_text = f"Designed objective-derived architecture (prefix={api_prefix}) at {out_path}."
+        else:
+            extra_fields = llm_choices.get("extra_task_fields", ["priority", "due_date"])
+            if not isinstance(extra_fields, list):
+                extra_fields = ["priority", "due_date"]
+            raw_modules = llm_choices.get("modules")
+            modules = (
+                {str(k): str(v) for k, v in raw_modules.items()}
+                if isinstance(raw_modules, dict) and raw_modules
+                else {
+                    "backend": f"{ctx.workspace_subdir}/app/task_app.py",
+                    "api": f"{ctx.workspace_subdir}/app/api.py",
+                    "frontend": f"{ctx.workspace_subdir}/frontend/index.html",
+                    "frontend_js": f"{ctx.workspace_subdir}/frontend/app.js",
+                    "tests": f"{ctx.workspace_subdir}/tests/test_task_app.py",
+                }
+            )
+            database_desc = str(llm_choices.get("database") or "").strip() or (
+                "SQLite WAL (schema_migrations, users, tokens, tasks with FK, CHECK constraints, indexes)"
+            )
+            arch = {
+                "objective": run_objective,
+                "source": "llm_derived" if on_llm_path else "built_in_taskflow_template",
+                "api_prefix": api_prefix,
+                "extra_task_fields": [str(f) for f in extra_fields[:5]],
+                "modules": modules,
+                "database": database_desc,
+                "security_controls": [
+                    "PBKDF2-HMAC-SHA256 salted password hashing (never plaintext)",
+                    "Constant-time token lookup & owner_id enforcement on every CRUD operation",
+                    "Strict parameterized SQL queries (zero f-string SQL interpolation)",
+                ],
+                "prd_loaded": prd_read.success,
+                "requirements_loaded": req_read.success,
+                "llm_architecture_choices": llm_choices,
+            }
+            summary_text = f"Designed modular SQLite + auth CRUD architecture (prefix={api_prefix}) at {out_path}."
+
         call("workspace_write_file", {"path": out_path, "content": json.dumps(arch, indent=2), "media_type": "application/json"})
         return AgentResult(
             agent_id=profile.agent_id,
             task_id=ctx.task_id,
             context_id=ctx.context_id,
             success=True,
-            summary=f"Designed modular SQLite + auth CRUD architecture (prefix={api_prefix}) at {out_path}.",
+            summary=summary_text,
             data={"artifact_path": out_path, "architecture": arch},
         )
 

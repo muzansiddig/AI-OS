@@ -113,6 +113,7 @@ def test_llm_path_derives_prd_and_requirements_from_objective_without_taskflow(t
                     "tasks": [
                         {"task_id": "t_prd", "objective": "Write PRD", "agent_id": "product_manager_agent", "dependencies": []},
                         {"task_id": "t_req", "objective": "Analyze requirements", "agent_id": "requirements_analyst_agent", "dependencies": ["t_prd"]},
+                        {"task_id": "t_arch", "objective": "Design architecture", "agent_id": "software_architect_agent", "dependencies": ["t_req"]},
                     ],
                 }
             )
@@ -149,6 +150,18 @@ def test_llm_path_derives_prd_and_requirements_from_objective_without_taskflow(t
                     },
                 }
             )
+        if agent_id == "software_architect_agent":
+            return json.dumps(
+                {
+                    "reasoning": "Design clinic booking API and SQLite schema.",
+                    "decision": "Expose /api/v1 booking routes backed by vet_clinic SQLite tables",
+                    "architecture_choices": {
+                        "api_prefix": "/api/v1",
+                        "modules": {"backend": "app/vet_booking.py", "tests": "tests/test_vet_booking.py"},
+                        "database": "SQLite WAL (pet_owners, pets, veterinarians, appointments)",
+                    },
+                }
+            )
         return json.dumps({"reasoning": "proceed", "decision": "execute"})
 
     sched = ModelScheduler(max_concurrency=1, test_backend=vet_llm_double)
@@ -178,6 +191,15 @@ def test_llm_path_derives_prd_and_requirements_from_objective_without_taskflow(t
     assert "task_fields" not in spec
     assert "TaskFlow" not in req_text
     assert "Blank task title" not in req_text
+
+    arch_text = (proj_dir / "architecture.json").read_text(encoding="utf-8")
+    arch = json.loads(arch_text)
+    assert arch["source"] == "llm_derived"
+    assert arch["objective"] == vet_objective
+    assert arch["modules"]["backend"] == "app/vet_booking.py"
+    assert "task_app.py" not in arch_text
+    assert "test_task_app.py" not in arch_text
+    assert "users, tokens, tasks" not in arch_text
 
     # Stored memory summary must also be objective-derived, not hardcoded TaskFlow
     stored = mgr._memory.list_items(owner_id=alice.owner_id, namespace="project", scope_id=run["run_id"])
