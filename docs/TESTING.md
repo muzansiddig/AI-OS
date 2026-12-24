@@ -6,7 +6,7 @@
 |---|---|---|
 | Gateway Unit, Security, Concurrency, & Orchestration | `python -m pytest gateway/tests -v` | Auth, IDOR, workspace jail, SSRF, SQLite v6 WAL concurrency, atomic job claiming/leases, action-bound approvals, contextual ALLOW/ASK/DENY policy, DAG validation/budgets, VerificationEngine, Agency E2E |
 | Sandbox Sync Subset *(Windows sandbox without loopback socketpair)* | `python -m pytest gateway/tests --ignore=gateway/tests/test_self_improvement.py -q` | All 103 synchronous tests (excludes 7 `IsolatedAsyncioTestCase` tests in `test_self_improvement.py`) |
-| TaskFlow Reference Project | `python -m pytest workspace/projects/run_eceff93a97d1/tests/test_task_app.py -q` | Generated full-stack project regression (8 tests) |
+| TaskFlow Reference Project | `python -m pytest examples/taskflow_reference/tests/test_task_app.py -q` | Reference full-stack project regression (8 tests) |
 | OpenHands Service Adapter | `python -m unittest discover -s services/openhands/tests -t services/openhands -v` | Workspace containment & bounded iterations (3 tests) |
 | Architectural & Static Checks | `python -m compileall -q gateway services scripts && node --check gateway/app/static/app.js && python scripts/verify_system.py` | Bytecode compilation, JS syntax, config/registry/planner invariants |
 

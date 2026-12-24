@@ -47,15 +47,15 @@ jobs:
       - name: Validate frontend JavaScript syntax
         run: |
           node --check gateway/app/static/app.js
-          node --check workspace/projects/run_eceff93a97d1/frontend/app.js
+          node --check examples/taskflow_reference/frontend/app.js
 
       - name: Run Gateway unit, security, intelligence, and orchestration tests
         run: |
           pytest gateway/tests -v
 
-      - name: Run TaskFlow project tests
+      - name: Run TaskFlow reference example tests
         run: |
-          pytest workspace/projects/run_eceff93a97d1/tests/test_task_app.py -v
+          pytest examples/taskflow_reference/tests/test_task_app.py -v
 
       - name: Run OpenHands adapter unit tests
         run: |

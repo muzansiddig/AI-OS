@@ -26,10 +26,12 @@ terminal_logs/
 workspace/data/
 workspace/logs/
 workspace/owners/
+workspace/projects/
 workspace/temp/
 workspace/downloads/
 workspace/uploads/
 workspace/outputs/
+examples/taskflow_reference/data/
 
 # Local scratch notes
 .todo.json

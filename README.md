@@ -135,9 +135,11 @@ ollama serve
 ## Exact Verification & Test Commands
 
 ```powershell
-python -m compileall -q gateway services scripts
+python -m compileall -q gateway services scripts examples
 node --check gateway/app/static/app.js
+node --check examples/taskflow_reference/frontend/app.js
 pytest gateway/tests -v
+pytest examples/taskflow_reference/tests/test_task_app.py -v
 python -m unittest discover -s services/openhands/tests -t services/openhands -v
 python scripts/verify_system.py
 python scripts/benchmark_local.py
