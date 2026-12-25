@@ -1,9 +1,14 @@
 # AI-OS V2 — Production / Cloud Container (Docker, Render, Railway)
 FROM python:3.12-slim
 
+COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /uvx /usr/local/bin/
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
+    UV_NO_CACHE=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_PROJECT_ENVIRONMENT=/opt/venv \
+    PATH="/opt/venv/bin:${PATH}" \
     GATEWAY_HOST=0.0.0.0 \
     PORT=8000 \
     AI_OS_SANDBOX_MODE=restricted \
@@ -20,15 +25,9 @@ WORKDIR /app
 RUN groupadd --gid 1000 aios \
     && useradd --uid 1000 --gid aios --shell /bin/sh --create-home aios
 
-# Install strictly required Gateway runtime dependencies
-RUN pip install --upgrade pip \
-    && pip install \
-        "fastapi>=0.115.0" \
-        "httpx>=0.27.0" \
-        "pydantic>=2.9.0" \
-        "python-dotenv>=1.0.0" \
-        "uvicorn>=0.30.0" \
-        "psutil>=6.0.0"
+# Install strictly locked Gateway runtime dependencies from gateway/uv.lock (no dev deps)
+COPY gateway/pyproject.toml gateway/uv.lock /app/gateway/
+RUN uv sync --project /app/gateway --frozen --no-dev --no-install-project
 
 # Copy application code & built-in verified skills (never secrets or local runtime data)
 COPY gateway /app/gateway

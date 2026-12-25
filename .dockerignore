@@ -1,9 +1,13 @@
 .git
 .github
+.venv
+**/.venv
+venv
 .env
 .env.*
 !.env.example
 __pycache__
+**/__pycache__
 *.pyc
 *.pyo
 .pytest_cache
@@ -13,10 +17,12 @@ runtime_data/
 workspace/logs/
 workspace/data/
 workspace/owners/
+workspace/projects/
 workspace/temp/
-workspace/uploads/
 workspace/downloads/
+workspace/uploads/
 workspace/outputs/
+examples/taskflow_reference/data/
 docs/engineering/
 *.db
 *.db-wal
