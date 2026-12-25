@@ -86,7 +86,7 @@ class InferenceResult:
         }
 
 
-ModelTier = Literal["default", "fast", "reasoning", "classifier", "planner", "agent", "summarizer"]
+ModelTier = Literal["default", "fast", "reasoning", "classifier", "planner", "agent", "summarizer", "vision"]
 _TRANSIENT_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
 
 
@@ -232,7 +232,7 @@ class ModelScheduler:
             )
 
     def resolve_model_for_tier(self, model_tier: ModelTier = "default") -> str:
-        if self._default_model_override:
+        if self._default_model_override and model_tier != "vision":
             return self._default_model_override
         mapping = {
             "fast": settings.fast_model,
@@ -241,9 +241,39 @@ class ModelScheduler:
             "planner": settings.planner_model,
             "agent": settings.agent_model,
             "summarizer": settings.summarizer_model,
+            "vision": settings.vision_model,
             "default": settings.default_model,
         }
         return mapping.get(model_tier, settings.default_model).removeprefix("ollama/")
+
+    def unload_model(self, model_name: str, *, timeout: float = 10.0) -> bool:
+        """Explicitly unload an Ollama model from VRAM/RAM using keep_alive=0."""
+        if self._test_backend is not None:
+            return True
+        clean = model_name.removeprefix("ollama/").strip()
+        if not clean:
+            return False
+        try:
+            resp = httpx.post(
+                f"{self.ollama_base_url}/api/generate",
+                json={"model": clean, "keep_alive": 0, "prompt": "", "stream": False},
+                timeout=min(timeout, 15.0),
+            )
+            return resp.status_code == 200
+        except Exception:
+            return False
+
+    def _acquire_with_cancel(self, timeout: float, cancel_event: threading.Event | None) -> bool:
+        """Acquire an inference slot while cooperatively checking cancel_event every 0.25s."""
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        while True:
+            if cancel_event and cancel_event.is_set():
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self._sem.acquire(timeout=min(0.25, remaining)):
+                return True
 
     def _record_error_class(self, error_class: str) -> None:
         self._error_classes[error_class] = self._error_classes.get(error_class, 0) + 1
@@ -299,9 +329,17 @@ class ModelScheduler:
         allow_network: bool = True,
         model_tier: ModelTier = "default",
         max_retries: int = 0,
+        images: list[str] | None = None,
+        model_override: str | None = None,
+        keep_alive: str | int | None = None,
+        queue_timeout: float | None = None,
     ) -> InferenceResult:
-        """Schedule a bounded local LLM call through the centralized queue with failure classification & bounded retries."""
-        chosen_model = self.resolve_model_for_tier(model_tier)
+        """Schedule a bounded local LLM/VLM call through the centralized queue with failure classification & bounded retries."""
+        chosen_model = (
+            model_override.removeprefix("ollama/").strip()
+            if model_override
+            else self.resolve_model_for_tier(model_tier)
+        )
         prompt_hash = hashlib.sha256(
             f"{system_prompt}\n---\n{user_prompt}".encode("utf-8", errors="replace")
         ).hexdigest()[:16]
@@ -375,12 +413,16 @@ class ModelScheduler:
             self._queued += 1
             self._total_calls += 1
 
-        acquired = self._sem.acquire(timeout=min(10.0, timeout or self.default_timeout))
+        eff_timeout = min(timeout or self.default_timeout, 120.0)
+        wait_budget = float(queue_timeout) if queue_timeout is not None else eff_timeout
+        acquired = self._acquire_with_cancel(wait_budget, cancel_event)
         if not acquired:
+            was_cancelled = bool(cancel_event and cancel_event.is_set())
             with self._lock:
                 self._queued = max(0, self._queued - 1)
-                self._ollama_failures += 1
-                self._record_error_class("queue_timeout")
+                if not was_cancelled:
+                    self._ollama_failures += 1
+                    self._record_error_class("queue_timeout")
             return InferenceResult(
                 success=False,
                 content="",
@@ -388,8 +430,8 @@ class ModelScheduler:
                 model=chosen_model,
                 duration_ms=0.0,
                 prompt_sha256=prompt_hash,
-                error="scheduler_queue_timeout",
-                error_class="queue_timeout",
+                error="cancelled" if was_cancelled else "scheduler_queue_timeout",
+                error_class="cancelled" if was_cancelled else "queue_timeout",
             )
 
         with self._lock:
@@ -402,11 +444,14 @@ class ModelScheduler:
         last_err_class = "unavailable"
         attempts_used = 0
         try:
+            user_msg: dict[str, Any] = {"role": "user", "content": user_prompt[:8000]}
+            if images:
+                user_msg["images"] = [str(img) for img in images[:4]]
             payload: dict[str, Any] = {
                 "model": chosen_model,
                 "messages": [
                     {"role": "system", "content": system_prompt[:3000]},
-                    {"role": "user", "content": user_prompt[:8000]},
+                    user_msg,
                 ],
                 "stream": False,
                 "options": {
@@ -416,8 +461,9 @@ class ModelScheduler:
             }
             if json_mode:
                 payload["format"] = "json"
+            if keep_alive is not None:
+                payload["keep_alive"] = keep_alive
 
-            eff_timeout = min(timeout or self.default_timeout, 120.0)
             for attempt in range(1, bounded_retries + 2):
                 attempts_used = attempt
                 if cancel_event and cancel_event.is_set():
