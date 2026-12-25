@@ -164,7 +164,12 @@ class ScreenCaptureEngine:
                 eff_region = BoundingBox(grab_box["left"], grab_box["top"], grab_box["width"], grab_box["height"])
                 dpi = _windows_monitor_dpi_scale(grab_box["left"], grab_box["top"], grab_box["width"], grab_box["height"])
 
-            shot = sct.grab(grab_box)
+            try:
+                shot = sct.grab(grab_box)
+            except Exception as exc:
+                raise ScreenCaptureUnavailableError(
+                    f"Screen capture failed (display may be locked, asleep, or non-interactive): {exc}"
+                ) from exc
             img = Image.frombytes("RGB", shot.size, shot.rgb)
 
         orig_w, orig_h = img.size

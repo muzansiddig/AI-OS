@@ -1,0 +1,224 @@
+{
+  "timestamp_utc": "2026-12-25T12:30:59Z",
+  "operating_mode": "lightweight_local",
+  "mode_reason": "Degraded to lightweight_local mode (free RAM=1.20 GB, no Ollama VLM installed, VRAM=1907/2048 MiB); using UIA + DOM + RapidOCR + OpenCV.",
+  "desktop_unlocked_for_live_gui": false,
+  "hardware_start": {
+    "timestamp": 1798201804.055,
+    "cpu_cores_physical": 4,
+    "cpu_cores_logical": 8,
+    "cpu_percent": 100.0,
+    "ram_total_gb": 15.77,
+    "ram_available_gb": 1.2,
+    "ram_used_percent": 92.4,
+    "gpu_name": "NVIDIA GeForce MX450",
+    "vram_total_mb": 2048.0,
+    "vram_free_mb": 1907.0,
+    "has_display": true
+  },
+  "hardware_end": {
+    "timestamp": 1798201859.065,
+    "cpu_cores_physical": 4,
+    "cpu_cores_logical": 8,
+    "cpu_percent": 89.5,
+    "ram_total_gb": 15.77,
+    "ram_available_gb": 1.02,
+    "ram_used_percent": 93.6,
+    "gpu_name": "NVIDIA GeForce MX450",
+    "vram_total_mb": 2048.0,
+    "vram_free_mb": 1907.0,
+    "has_display": true
+  },
+  "ollama_installed_models": [
+    "qwen2.5:3b",
+    "llama3.2:latest",
+    "qwen3:8b",
+    "qwen2.5:1.5b"
+  ],
+  "ollama_inference_probe": {
+    "tested": true,
+    "model": "qwen2.5:1.5b",
+    "success": false,
+    "latency_ms": 21625.0,
+    "tokens_per_sec": null,
+    "error": "TimeoutException"
+  },
+  "summary_metrics": {
+    "total_categories": 15,
+    "executed_categories": 13,
+    "passed_categories": 13,
+    "skipped_categories": 2,
+    "end_to_end_task_success_rate": 1.0,
+    "element_detection_accuracy": 1.0,
+    "visual_grounding_accuracy": 1.0,
+    "action_success_rate": 1.0,
+    "recovery_success_rate": 1.0,
+    "average_category_duration_ms": 1937.65,
+    "total_suite_duration_ms": 56273.12,
+    "unnecessary_actions": 0,
+    "process_rss_mb": 162.4
+  },
+  "categories": [
+    {
+      "id": 1,
+      "category": "mouse_accuracy",
+      "status": "skipped_locked_desktop",
+      "passed": false,
+      "duration_ms": 1.26,
+      "details": {
+        "live_os": false,
+        "note": "Desktop locked or UI-restricted; live cursor movement skipped honestly."
+      }
+    },
+    {
+      "id": 2,
+      "category": "keyboard_accuracy_and_safety",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 0.11,
+      "details": {
+        "forbidden_hotkey_blocked": true
+      }
+    },
+    {
+      "id": 3,
+      "category": "window_management",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 44.06,
+      "details": {
+        "live_os": false,
+        "mock_verified": true,
+        "apps_detected": 7
+      }
+    },
+    {
+      "id": 4,
+      "category": "screen_capture",
+      "status": "skipped_locked_desktop",
+      "passed": false,
+      "duration_ms": 25.37,
+      "details": {
+        "note": "Screen capture failed (display may be locked, asleep, or non-interactive): Windows graphics function failed (no error provided): BitBlt"
+      }
+    },
+    {
+      "id": 5,
+      "category": "ocr_accuracy",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 11064.27,
+      "details": {
+        "matched": 6,
+        "total": 6,
+        "accuracy": 1.0,
+        "cache_hit_ms": 3.501
+      }
+    },
+    {
+      "id": 6,
+      "category": "visual_grounding_accuracy",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 253.33,
+      "details": {
+        "hits": 6,
+        "total": 6,
+        "accuracy": 1.0
+      }
+    },
+    {
+      "id": 7,
+      "category": "accessibility_interaction",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 4436.33,
+      "details": {
+        "dom_elements": 3,
+        "live_uia_tested": false
+      }
+    },
+    {
+      "id": 8,
+      "category": "browser_navigation",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 157.07,
+      "details": {
+        "title": "Page 2"
+      }
+    },
+    {
+      "id": 9,
+      "category": "dynamic_website_interaction",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 401.43,
+      "details": {
+        "js_output_verified": true
+      }
+    },
+    {
+      "id": 10,
+      "category": "form_completion",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 401.43,
+      "details": {
+        "form_value_verified": true
+      }
+    },
+    {
+      "id": 11,
+      "category": "file_management",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 402.93,
+      "details": {
+        "xlsx_verified": true,
+        "bytes": 4994
+      }
+    },
+    {
+      "id": 12,
+      "category": "multi_application_workflow",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 1194.93,
+      "details": {
+        "state": "COMPLETED"
+      }
+    },
+    {
+      "id": 13,
+      "category": "recovery_from_unexpected_dialogs",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 8669.27,
+      "details": {
+        "recoveries": 1
+      }
+    },
+    {
+      "id": 14,
+      "category": "long_running_tasks",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 888.52,
+      "details": {
+        "completed_steps": 8
+      }
+    },
+    {
+      "id": 15,
+      "category": "task_interruption_and_resumption",
+      "status": "passed",
+      "passed": true,
+      "duration_ms": 1124.43,
+      "details": {
+        "interrupted_state": "CANCELLED",
+        "resumed_state": "COMPLETED"
+      }
+    }
+  ]
+}

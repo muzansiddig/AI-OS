@@ -1,0 +1,666 @@
+{
+  "timestamp_utc": "2026-12-25T12:32:56Z",
+  "hardware": {
+    "timestamp": 1798201826.98,
+    "cpu_cores_physical": 4,
+    "cpu_cores_logical": 8,
+    "cpu_percent": 80.6,
+    "ram_total_gb": 15.77,
+    "ram_available_gb": 1.3,
+    "ram_used_percent": 91.7,
+    "gpu_name": "NVIDIA GeForce MX450",
+    "vram_total_mb": 2048.0,
+    "vram_free_mb": 1907.0,
+    "has_display": true
+  },
+  "passed_count": 5,
+  "total_tests": 5,
+  "tests": [
+    {
+      "test_id": "TEST_A",
+      "name": "Browser Research — 20 Canadian Recruitment Companies to Verified Excel",
+      "passed": true,
+      "duration_ms": 113076.99,
+      "expected": "20 Canadian recruiters visited via live Chrome, honest provenance recorded, verified .xlsx saved.",
+      "actual": {
+        "total_companies": 20,
+        "verified_or_partial_sites": 17,
+        "blocked_challenge_sites": 0,
+        "unreachable_sites": 0,
+        "companies_with_found_email": 7,
+        "companies_with_found_phone": 11,
+        "spreadsheet_path": "C:\\Users\\muzan\\Downloads\\AI-OS-main\\runtime_data\\acceptance_workspace\\canadian_recruitment_companies.xlsx",
+        "spreadsheet_verified": true
+      },
+      "screenshots": [
+        "C:\\Users\\muzan\\Downloads\\AI-OS-main\\runtime_data\\acceptance_evidence\\test_a_company_1.png",
+        "C:\\Users\\muzan\\Downloads\\AI-OS-main\\runtime_data\\acceptance_evidence\\test_a_company_2.png",
+        "C:\\Users\\muzan\\Downloads\\AI-OS-main\\runtime_data\\acceptance_evidence\\test_a_company_3.png"
+      ],
+      "logs": [
+        "[01/20] Randstad Canada: status=verified_official_site, emails=1(found), phones=1(found), locs=4",
+        "[02/20] Robert Half Canada: status=verified_official_site, emails=0(not_verified), phones=0(not_verified), locs=0",
+        "[03/20] Hays Canada: status=verified_official_site, emails=0(not_verified), phones=0(not_verified), locs=1",
+        "[04/20] Michael Page Canada: status=verified_official_site, emails=2(found), phones=2(found), locs=4",
+        "[05/20] Adecco Canada: status=verified_official_site, emails=0(not_verified), phones=0(not_verified), locs=4",
+        "[06/20] Manpower Canada: status=verified_official_site, emails=0(not_verified), phones=0(not_verified), locs=1",
+        "[07/20] Kelly Services Canada: status=verified_official_site, emails=0(not_verified), phones=0(not_verified), locs=1",
+        "[08/20] Express Employment Professionals Canada: status=verified_official_site, emails=2(found), phones=2(found), locs=1",
+        "[09/20] Aerotek Canada: status=verified_official_site, emails=0(not_verified), phones=0(not_verified), locs=1",
+        "[10/20] TEKsystems Canada: status=verified_official_site, emails=0(not_verified), phones=3(found), locs=2",
+        "[11/20] Robert Walters Canada: status=not_verified, emails=0(not_verified), phones=0(not_verified), locs=0",
+        "[12/20] Drake International Canada: status=verified_official_site, emails=0(not_verified), phones=1(found), locs=4",
+        "[13/20] Altis Recruitment: status=verified_official_site, emails=2(found), phones=3(found), locs=4",
+        "[14/20] Procom: status=not_verified, emails=0(not_verified), phones=0(not_verified), locs=0",
+        "[15/20] S.i. Systems: status=verified_official_site, emails=0(not_verified), phones=3(found), locs=4",
+        "[16/20] LRO Staffing: status=verified_official_site, emails=1(found), phones=1(found), locs=0",
+        "[17/20] Angus One: status=not_verified, emails=0(not_verified), phones=0(not_verified), locs=0",
+        "[18/20] Swim Recruiting: status=verified_official_site, emails=3(found), phones=1(found), locs=2",
+        "[19/20] TalentWorld: status=verified_official_site, emails=0(not_verified), phones=3(found), locs=4",
+        "[20/20] Bilingual Source: status=verified_official_site, emails=2(found), phones=1(found), locs=3"
+      ],
+      "records": [
+        {
+          "company_name": "Randstad Canada",
+          "official_website": "https://www.randstad.ca/",
+          "emails": [
+            "scams@randstad.ca"
+          ],
+          "phones": [
+            "+1-800-540-3594"
+          ],
+          "locations": [
+            "brampton",
+            "calgary",
+            "hamilton",
+            "kitchener"
+          ],
+          "contact_page_url": "https://www.randstad.ca/contact-us/",
+          "email_status": "found",
+          "phone_status": "found",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.randstad.ca/",
+            "https://www.randstad.ca/contact-us/"
+          ],
+          "notes": "Visited 2 page(s).",
+          "collected_at": 1798201835.382
+        },
+        {
+          "company_name": "Robert Half Canada",
+          "official_website": "https://www.roberthalf.com/ca/en",
+          "emails": [],
+          "phones": [],
+          "locations": [],
+          "contact_page_url": "https://www.roberthalf.com/ca/en/contact",
+          "email_status": "not_verified",
+          "phone_status": "not_verified",
+          "location_status": "not_verified",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.roberthalf.com/ca/en"
+          ],
+          "notes": "Visited 1 page(s). No public email listed in plain text; contact form/page available.",
+          "collected_at": 1798201843.239
+        },
+        {
+          "company_name": "Hays Canada",
+          "official_website": "https://www.hays.ca/",
+          "emails": [],
+          "phones": [],
+          "locations": [
+            "Canada"
+          ],
+          "contact_page_url": "https://www.hays.ca/recruitment/contact-us",
+          "email_status": "not_verified",
+          "phone_status": "not_verified",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.hays.ca/",
+            "https://www.hays.ca/recruitment/contact-us"
+          ],
+          "notes": "Visited 2 page(s). No public email listed in plain text; contact form/page available.",
+          "collected_at": 1798201849.575
+        },
+        {
+          "company_name": "Michael Page Canada",
+          "official_website": "https://www.michaelpage.ca/",
+          "emails": [
+            "montreal@michaelpage.ca",
+            "toronto@michaelpage.ca"
+          ],
+          "phones": [
+            "+1-514-228-1440",
+            "+1-416-306-3900"
+          ],
+          "locations": [
+            "Canada",
+            "Mississauga",
+            "Vancouver",
+            "Toronto"
+          ],
+          "contact_page_url": "https://www.michaelpage.ca/contact-us",
+          "email_status": "found",
+          "phone_status": "found",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.michaelpage.ca/",
+            "https://www.michaelpage.ca/contact-us"
+          ],
+          "notes": "Visited 2 page(s).",
+          "collected_at": 1798201854.959
+        },
+        {
+          "company_name": "Adecco Canada",
+          "official_website": "https://www.adecco.ca/",
+          "emails": [],
+          "phones": [],
+          "locations": [
+            "CANADA",
+            "Ontario",
+            "Alberta",
+            "British Columbia"
+          ],
+          "contact_page_url": "https://www.adecco.com/en-ca/contact-us",
+          "email_status": "not_verified",
+          "phone_status": "not_verified",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.adecco.com/en-ca",
+            "https://www.adecco.com/en-ca/contact-us"
+          ],
+          "notes": "Visited 2 page(s). No public email listed in plain text; contact form/page available.",
+          "collected_at": 1798201864.212
+        },
+        {
+          "company_name": "Manpower Canada",
+          "official_website": "https://www.manpower.ca/",
+          "emails": [],
+          "phones": [],
+          "locations": [
+            "Canada"
+          ],
+          "contact_page_url": "https://www.manpower.ca/en/about-us/contact-us",
+          "email_status": "not_verified",
+          "phone_status": "not_verified",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.manpower.ca/",
+            "https://www.manpower.ca/en/about-us/contact-us"
+          ],
+          "notes": "Visited 2 page(s). No public email listed in plain text; contact form/page available.",
+          "collected_at": 1798201871.562
+        },
+        {
+          "company_name": "Kelly Services Canada",
+          "official_website": "https://www.kellyservices.ca/",
+          "emails": [],
+          "phones": [],
+          "locations": [
+            "CANADA"
+          ],
+          "contact_page_url": "https://www.kellyservices.ca/en-ca/",
+          "email_status": "not_verified",
+          "phone_status": "not_verified",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.kellyservices.ca/en-ca/"
+          ],
+          "notes": "Visited 1 page(s). No public email listed in plain text; contact form/page available.",
+          "collected_at": 1798201874.377
+        },
+        {
+          "company_name": "Express Employment Professionals Canada",
+          "official_website": "https://www.expresspros.com/ca/",
+          "emails": [
+            "onlineinfo@expresspros.com",
+            "webmaster@expresspros.com"
+          ],
+          "phones": [
+            "+1-800-222-4057",
+            "+1-405-840-5000"
+          ],
+          "locations": [
+            "CANADA"
+          ],
+          "contact_page_url": "https://www.expresspros.ca/website-contact",
+          "email_status": "found",
+          "phone_status": "found",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.expresspros.ca/",
+            "https://www.expresspros.ca/website-contact"
+          ],
+          "notes": "Visited 2 page(s).",
+          "collected_at": 1798201884.714
+        },
+        {
+          "company_name": "Aerotek Canada",
+          "official_website": "https://www.aerotek.com/en-ca",
+          "emails": [],
+          "phones": [],
+          "locations": [
+            "Canada"
+          ],
+          "contact_page_url": "https://www.aerotek.com/en/contact-us",
+          "email_status": "not_verified",
+          "phone_status": "not_verified",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.aerotek.com/en",
+            "https://www.aerotek.com/en/contact-us"
+          ],
+          "notes": "Visited 2 page(s). No public email listed in plain text; contact form/page available.",
+          "collected_at": 1798201889.942
+        },
+        {
+          "company_name": "TEKsystems Canada",
+          "official_website": "https://www.teksystems.com/en-ca",
+          "emails": [],
+          "phones": [
+            "+1-905-283-1300",
+            "+1-800-254-0778",
+            "+1-905-283-1390"
+          ],
+          "locations": [
+            "Canada",
+            "Mississauga"
+          ],
+          "contact_page_url": "https://www.teksystems.com/en-ca/contact-us",
+          "email_status": "not_verified",
+          "phone_status": "found",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.teksystems.com/en-ca",
+            "https://www.teksystems.com/en-ca/contact-us"
+          ],
+          "notes": "Visited 2 page(s). No public email listed in plain text; contact form/page available.",
+          "collected_at": 1798201894.463
+        },
+        {
+          "company_name": "Robert Walters Canada",
+          "official_website": "https://www.robertwalters.ca/",
+          "emails": [],
+          "phones": [],
+          "locations": [],
+          "contact_page_url": "",
+          "email_status": "not_verified",
+          "phone_status": "not_verified",
+          "location_status": "not_verified",
+          "verification_status": "not_verified",
+          "source_urls": [
+            "https://www.robertwalters.ca/"
+          ],
+          "notes": "Visited 1 page(s). No public email or phone found on visited pages; left blank honestly.",
+          "collected_at": 1798201895.766
+        },
+        {
+          "company_name": "Drake International Canada",
+          "official_website": "https://ca.drakeintl.com/",
+          "emails": [],
+          "phones": [
+            "+1-800-463-7253"
+          ],
+          "locations": [
+            "Canada",
+            "Mississauga",
+            "Calgary",
+            "Edmonton"
+          ],
+          "contact_page_url": "https://ca.drakeintl.com/contact-forms/",
+          "email_status": "not_verified",
+          "phone_status": "found",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://ca.drakeintl.com/",
+            "https://ca.drakeintl.com/contact-forms/"
+          ],
+          "notes": "Visited 2 page(s). No public email listed in plain text; contact form/page available.",
+          "collected_at": 1798201905.199
+        },
+        {
+          "company_name": "Altis Recruitment",
+          "official_website": "https://www.altisrecruitment.com/",
+          "emails": [
+            "accessibility@altisrecruitment.com",
+            "media@altisrecruitment.com"
+          ],
+          "phones": [
+            "+1-877-579-5808",
+            "+1-416-214-9280",
+            "+1-613-230-5393"
+          ],
+          "locations": [
+            "Canada",
+            "Oakville",
+            "Mississauga",
+            "Ottawa"
+          ],
+          "contact_page_url": "https://www.altis.com/contact-us",
+          "email_status": "found",
+          "phone_status": "found",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.altis.com/",
+            "https://www.altis.com/contact-us"
+          ],
+          "notes": "Visited 2 page(s).",
+          "collected_at": 1798201909.551
+        },
+        {
+          "company_name": "Procom",
+          "official_website": "https://www.procomservices.com/",
+          "emails": [],
+          "phones": [],
+          "locations": [],
+          "contact_page_url": "",
+          "email_status": "not_verified",
+          "phone_status": "not_verified",
+          "location_status": "not_verified",
+          "verification_status": "not_verified",
+          "source_urls": [
+            "https://www.procomservices.com/"
+          ],
+          "notes": "Visited 1 page(s). No public email or phone found on visited pages; left blank honestly.",
+          "collected_at": 1798201910.657
+        },
+        {
+          "company_name": "S.i. Systems",
+          "official_website": "https://www.sisystems.com/",
+          "emails": [],
+          "phones": [
+            "+1-403-263-1200",
+            "+1-403-263-4090",
+            "+1-604-648-6217"
+          ],
+          "locations": [
+            "Calgary",
+            "Vancouver",
+            "Edmonton",
+            "Mississauga"
+          ],
+          "contact_page_url": "https://www.sisystems.com/contact",
+          "email_status": "not_verified",
+          "phone_status": "found",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.sisystems.com/",
+            "https://www.sisystems.com/contact/"
+          ],
+          "notes": "Visited 2 page(s). No public email listed in plain text; contact form/page available.",
+          "collected_at": 1798201915.792
+        },
+        {
+          "company_name": "LRO Staffing",
+          "official_website": "https://www.lrostaffing.com/",
+          "emails": [
+            "info@lrostaffing.com"
+          ],
+          "phones": [
+            "+1-613-566-7048"
+          ],
+          "locations": [],
+          "contact_page_url": "https://www.lrostaffing.com/contact/",
+          "email_status": "found",
+          "phone_status": "found",
+          "location_status": "not_verified",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.lrostaffing.com/",
+            "https://www.lrostaffing.com/contact/"
+          ],
+          "notes": "Visited 2 page(s).",
+          "collected_at": 1798201918.064
+        },
+        {
+          "company_name": "Angus One",
+          "official_website": "https://www.angusone.com/",
+          "emails": [],
+          "phones": [],
+          "locations": [],
+          "contact_page_url": "",
+          "email_status": "not_verified",
+          "phone_status": "not_verified",
+          "location_status": "not_verified",
+          "verification_status": "not_verified",
+          "source_urls": [
+            "https://www.angusone.com/"
+          ],
+          "notes": "Visited 1 page(s). No public email or phone found on visited pages; left blank honestly.",
+          "collected_at": 1798201918.763
+        },
+        {
+          "company_name": "Swim Recruiting",
+          "official_website": "https://www.swimrecruiting.com/",
+          "emails": [
+            "info@swimrecruiting.com",
+            "simon.wood@swimrecruiting.com",
+            "bodil.geyer@swimrecruiting.com"
+          ],
+          "phones": [
+            "+1-604-689-7946"
+          ],
+          "locations": [
+            "Vancouver",
+            "Canada"
+          ],
+          "contact_page_url": "https://swimrecruiting.com/contact/",
+          "email_status": "found",
+          "phone_status": "found",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://swimrecruiting.com/",
+            "https://swimrecruiting.com/contact/"
+          ],
+          "notes": "Visited 2 page(s).",
+          "collected_at": 1798201923.447
+        },
+        {
+          "company_name": "TalentWorld",
+          "official_website": "https://www.talentworld.com/",
+          "emails": [],
+          "phones": [
+            "+1-613-380-2056",
+            "+1-416-863-1800",
+            "+1-905-819-5370"
+          ],
+          "locations": [
+            "Ontario",
+            "Alberta",
+            "Quebec",
+            "Mississauga"
+          ],
+          "contact_page_url": "https://www.talentworld.com/contact",
+          "email_status": "not_verified",
+          "phone_status": "found",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://www.talentworld.com/",
+            "https://www.talentworld.com/contact"
+          ],
+          "notes": "Visited 2 page(s). No public email listed in plain text; contact form/page available.",
+          "collected_at": 1798201932.013
+        },
+        {
+          "company_name": "Bilingual Source",
+          "official_website": "https://www.bilingualsource.com/",
+          "emails": [
+            "resumes@bilingualsource.com",
+            "sales@bilingualsource.com"
+          ],
+          "phones": [
+            "+1-416-515-8880"
+          ],
+          "locations": [
+            "Toronto",
+            "Canada",
+            "Ontario"
+          ],
+          "contact_page_url": "https://bilingualsource.com/contact-us/",
+          "email_status": "found",
+          "phone_status": "found",
+          "location_status": "found",
+          "verification_status": "verified_official_site",
+          "source_urls": [
+            "https://bilingualsource.com/",
+            "https://bilingualsource.com/contact-us/"
+          ],
+          "notes": "Visited 2 page(s).",
+          "collected_at": 1798201938.241
+        }
+      ]
+    },
+    {
+      "test_id": "TEST_B",
+      "name": "Desktop Workflow — Document Extraction to Verified Spreadsheet",
+      "passed": true,
+      "duration_ms": 1243.52,
+      "expected": "Read source document, extract 4 structured rows, write & verify exports/q4_operations_summary.xlsx.",
+      "actual": {
+        "runner_state": "COMPLETED",
+        "rows_extracted": 4,
+        "spreadsheet_path": "C:\\Users\\muzan\\Downloads\\AI-OS-main\\runtime_data\\acceptance_workspace\\exports\\q4_operations_summary.xlsx",
+        "independent_verification": {
+          "target_type": "spreadsheet",
+          "agent_reported_success": true,
+          "tool_reported_success": true,
+          "independently_verified": true,
+          "checks": [
+            {
+              "check": "valid_xlsx_workbook",
+              "passed": true,
+              "sheets": [
+                "Q4 Operations"
+              ]
+            },
+            {
+              "check": "min_data_rows",
+              "passed": true,
+              "data_rows": 4,
+              "required": 4
+            },
+            {
+              "check": "column:Region",
+              "passed": true
+            },
+            {
+              "check": "column:Headcount",
+              "passed": true
+            },
+            {
+              "check": "column:Quarterly Revenue CAD",
+              "passed": true
+            },
+            {
+              "check": "column:Lead",
+              "passed": true
+            }
+          ],
+          "defects": []
+        }
+      },
+      "screenshots": [],
+      "logs": [
+        "Read inbox/q4_operations_brief.txt (382 chars)",
+        "Created & verified q4_operations_summary.xlsx (4 rows)"
+      ]
+    },
+    {
+      "test_id": "TEST_C",
+      "name": "Multi-Application Workflow — Live Research -> Report -> Email Draft",
+      "passed": true,
+      "duration_ms": 9953.66,
+      "expected": "Live browser research on 2 official docs, organized report saved, .eml draft prepared without sending.",
+      "actual": {
+        "sources_collected": 2,
+        "report_exists": true,
+        "email_draft_exists": true,
+        "email_sent": false,
+        "runner_state": "COMPLETED"
+      },
+      "screenshots": [
+        "C:\\Users\\muzan\\Downloads\\AI-OS-main\\runtime_data\\acceptance_evidence\\test_c_research_page.png"
+      ],
+      "logs": [
+        "Visited https://playwright.dev/python/docs/intro (title='Installation | Playwright Python', status=200)",
+        "Visited https://fastapi.tiangolo.com/ (title='FastAPI - FastAPI', status=200)"
+      ]
+    },
+    {
+      "test_id": "TEST_D",
+      "name": "Visual Recovery — Unexpected Modal Dismissal & Task Completion",
+      "passed": true,
+      "duration_ms": 13808.39,
+      "expected": "Detect blocking popup visually, dismiss via RecoveryAgent, then click Export Ledger.",
+      "actual": {
+        "runner_state": "COMPLETED",
+        "popup_recovered": true,
+        "goal_text_verified": true,
+        "recovery_history": [
+          {
+            "step": 0,
+            "strategy": "dismiss_modal",
+            "reason": "Unexpected modal dialog detected; attempting dismissal via 'OK'.",
+            "dismiss_target": "OK",
+            "next_failed_method": null,
+            "wait_seconds": 0.0,
+            "scroll_direction": "down"
+          }
+        ]
+      },
+      "screenshots": [
+        "C:\\Users\\muzan\\Downloads\\AI-OS-main\\runtime_data\\acceptance_evidence\\test_d_before_popup.png",
+        "C:\\Users\\muzan\\Downloads\\AI-OS-main\\runtime_data\\acceptance_evidence\\test_d_after_recovery.png"
+      ],
+      "logs": [
+        "Recovery events: 1",
+        "Final banner verified=True"
+      ]
+    },
+    {
+      "test_id": "TEST_E",
+      "name": "Unknown Interface — Dynamic Discovery Without Hardcoded Coordinates or Selectors",
+      "passed": true,
+      "duration_ms": 11176.69,
+      "expected": "Ground randomized input and button by semantic/visual label alone and produce ALLOCATED:CA-2026-991.",
+      "actual": {
+        "randomized_ids": [
+          "fld_39874",
+          "act_25314"
+        ],
+        "randomized_offset_px": [
+          198,
+          58
+        ],
+        "runner_state": "COMPLETED",
+        "result_verified": true,
+        "methods_used": [
+          "browser_dom",
+          "browser_dom"
+        ]
+      },
+      "screenshots": [
+        "C:\\Users\\muzan\\Downloads\\AI-OS-main\\runtime_data\\acceptance_evidence\\test_e_unknown_before.png",
+        "C:\\Users\\muzan\\Downloads\\AI-OS-main\\runtime_data\\acceptance_evidence\\test_e_unknown_after.png"
+      ],
+      "logs": [
+        "Randomized IDs: fld_39874, act_25314 at (198, 58)",
+        "Verified output=True"
+      ]
+    }
+  ]
+}
