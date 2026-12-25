@@ -4,7 +4,7 @@
 
 AI-OS is a local-first, security-hardened multi-agent orchestration and agency platform built on Python, FastAPI, SQLite (WAL mode), and local Ollama inference.
 
-Instead of asking *"Which agent should I use?"*, the user submits an objective — and AI-OS classifies intent safely, validates security policy, builds a dependency-aware DAG plan across specialist agents, executes application-contained local tools (workspace jail + command allowlists — **not** an OS-level sandbox), runs an independent reviewer-and-correction loop, persists durable state, and delivers verified artifacts.
+Instead of asking *"Which agent should I use?"*, the user submits an objective — and AI-OS classifies intent safely, validates security policy, builds a dependency-aware DAG plan across specialist agents, executes generated tests and syntax checks strictly inside ephemeral Docker containers (failing closed if Docker is unavailable), runs an independent reviewer-and-correction loop, persists durable state, and delivers verified artifacts.
 
 ---
 
@@ -18,8 +18,11 @@ Instead of asking *"Which agent should I use?"*, the user submits an objective �
 - **LLM-generated behavior (requires a working LLM):**
   - With a working local Ollama server (or optional cloud chat fallback on `/chat`), `AgencyManager` requests dynamic DAG plans, `product_manager_agent`, `requirements_analyst_agent`, and `software_architect_agent` derive `prd.json`, `requirements_spec.json`, and `architecture.json` from the user's objective and model output (never hardcoded TaskFlow defaults), and coding specialists persist model-generated project files inside the owner's workspace.
   - Automated CI tests verify LLM causal wiring using explicit `test_double` backends (`test_causal_llm_agency_acceptance.py`, `test_p3_p4_evolution.py`, `test_honest_behavior.py`); live Ollama inference requires a local Ollama runtime and is **not** executed in GitHub Actions CI.
-- **No OS-level sandbox:**
-  - There is **no Docker/container or OS-level VM sandbox**. Containment is application-level only (owner-partitioned workspace jail, command allowlists, Windows JobObject resource caps, SSRF filtering, Python AST static scanning, and approval gates). Do **not** run untrusted or model-generated code on a shared or public host.
+- **Docker container sandbox & remaining limits:**
+  - All generated/user-supplied code and tests (`sandbox_run_tests`, `workspace_stage_and_test`, `js_syntax_validate`, and `SelfImprovementEngine` test/validation commands) execute through a single `SandboxRunner` interface (`DockerSandboxRunner` + `Dockerfile.sandbox`).
+  - Every container runs with `--network none`, non-root user (`1000:1000`), `--read-only` root filesystem, bounded `noexec,nosuid` `/tmp`, `--cap-drop ALL`, `--security-opt no-new-privileges:true`, CPU/memory/swap/PID/time limits, zero host environment variables/secrets, no Docker socket, only the run's workspace mounted at `/workspace`, and unconditional container removal after success, failure, timeout, or cancellation.
+  - **Fail-closed:** If Docker or `ai-os-sandbox:latest` is unavailable, code/test execution is refused (`SandboxUnavailableError`) with **no silent fallback to the host**, while non-execution Gateway endpoints (`/health`, `/ready`, chat, sessions, memory, intent routing) continue working.
+  - **Remaining limits:** Docker containers share the Linux kernel inside Docker Desktop's WSL2 VM (not a hardware microVM like Firecracker/Kata or user-space kernel like gVisor). The single run's workspace directory is mounted read-write during `pytest` runs (read-only for `js_syntax_validate`), and internal `git` repository inspection in `SelfImprovementEngine` runs on the host repo (strictly limited to `git`, never generated code). Do **not** expose local services to untrusted multi-tenant internet traffic without full deployment security review.
 
 ---
 
@@ -45,7 +48,7 @@ Every subsystem is labeled strictly according to verified execution evidence:
 | Circuit Breakers, Metrics (`/metrics`) & Trace Spans | **IMPLEMENTED AND VERIFIED** | `CLOSED` → `OPEN` → `HALF_OPEN`, safe capability fallback, JSON & Prometheus exposition |
 | Operations Dashboard (`/ui`) & Agency Studio | **IMPLEMENTED AND VERIFIED** | Live browser QA on `https://ai-os-gils.vercel.app/` (`1280x800` & `390x844`): `0` console errors, `0` unauthenticated `401` bursts, XSS-safe error banner, live `/ready` Sandbox/LLM status badges, ARIA `tablist`/`tab` accessibility, and `node --check` clean |
 | Cloud LLM Fallback (Gemini / OpenAI-Compatible) & Local Ollama | **IMPLEMENTED AND VERIFIED (MOCK/UNIT)** | Local Ollama (`OLLAMA_BASE_URL`) by default; optional cloud chat on Vercel via `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `AI_OS_LLM_API_KEY` (`test_ui_and_cloud_llm_reliability.py`) |
-| OS Container / VM Sandboxing (Docker) | **NOT IMPLEMENTED** | **There is no OS-level sandbox.** Unrestricted host shell execution remains **disabled by default**; workspace jail, Windows JobObject caps, `ProcessTracker`, and command allowlists provide application-level containment only |
+| Docker Container Execution Sandbox (`Dockerfile.sandbox`) | **IMPLEMENTED AND VERIFIED** | Fail-closed `DockerSandboxRunner` (`--network none`, non-root `1000:1000`, `--read-only`, `--cap-drop ALL`, CPU/memory/PID/time limits, workspace-only bind mount, guaranteed `docker rm -f` cleanup); verified against real Docker daemon (`test_docker_sandbox_isolation.py`) |
 
 ---
 
@@ -74,11 +77,11 @@ AI-OS follows an **independent-oracle QA methodology** (not just HTTP `200` or b
 | **API & Integration** | All FastAPI endpoints (`/health`, `/ready`, `/chat`, `/tasks`, `/jobs`, `/workflows/*`, `/evaluations`, `/desktop/*`), W3C `traceparent`, service registry/dispatcher/circuit breakers, offline connector mocks | `test_routing_and_auth.py`, `test_trace_architecture.py`, `test_phase2_safe_web_research.py` | **PASS** |
 | **AI Quality & Reproducibility** | Separation of technical `execution_status` from AI & Agent quality, fabricated citation/hallucination rejection, deterministic reproducibility across repeated runs, fixed-benchmark fair comparison | `test_ai_and_agent_quality_evaluation.py`, `test_qa_independent_verification.py` | **PASS** |
 | **Database & Schema Migrations** | Versioned migrations `v1 -> v10` on isolated temp DB copies, foreign-key `ON DELETE CASCADE`, `BEGIN IMMEDIATE` write safety, strict cross-owner isolation (`OwnershipError`) | `test_desktop_visual_control.py`, `test_batch4_memory_and_fts5.py`, `test_memory_isolation.py` | **PASS** |
-| **Security & Static AST Audit** | SQL injection in FTS5/memory, XSS payloads, SSRF (`127.0.0.1`, `[::1]`, `::ffff:127.0.0.1`, `169.254.169.254`, hex/decimal/octal IPs, redirects), workspace jail, allowlisted commands, 18 opt-in desktop permissions, zero `eval`/`exec`/`shell=True` in `gateway/app` | `test_hardened_scoped_access.py`, `test_security_regressions.py`, `test_execution_security.py`, `test_qa_independent_verification.py` | **PASS** |
+| **Security & Static AST Audit** | SQL injection in FTS5/memory, XSS payloads, SSRF (`127.0.0.1`, `[::1]`, `::ffff:127.0.0.1`, `169.254.169.254`, hex/decimal/octal IPs, redirects), workspace jail, allowlisted commands, real Docker container escape/resource/fail-closed isolation, 18 opt-in desktop permissions, zero `eval`/`exec`/`shell=True` in `gateway/app` | `test_docker_sandbox_isolation.py`, `test_hardened_scoped_access.py`, `test_security_regressions.py`, `test_execution_security.py`, `test_qa_independent_verification.py` | **PASS** |
 | **Performance (Load / Stress / Spike)** | 200-op parallel `Auth + IntentEngine` burst (`p95 < 25ms`, `p99 < 60ms`), 40 concurrent SQLite WAL read/write ops (0 lock failures), Desktop E-Stop latency across 10 sessions (`max < 100ms`) | `test_qa_independent_verification.py`, `test_desktop_visual_control.py` | **PASS** *(external k6/Locust/Lighthouse cloud load tests not run locally)* |
 | **UI/UX & Accessibility (A11y)** | Zero console errors, zero `alert()` popups, ARIA `tablist`/`tab`/`aria-selected`/`aria-label`, symmetric `4x2` tab grid, privacy shield on desktop screenshots, permanent `توقف كل التحكم` E-Stop button | Live Chromium QA + `test_ui_and_cloud_llm_reliability.py` | **PASS** |
 | **Responsive & Compatibility** | Desktop (`1280x800`) and Mobile (`390x844`) layout verified in Chromium with zero horizontal overflow and natural mobile scrolling | Live Chromium QA | **PASS (Chromium)** *(Firefox/Edge require multi-browser Playwright CI)* |
-| **Full Regression Suite** | End-to-end re-execution across Gateway, TaskFlow reference project, OpenHands, JS syntax, Python bytecode, and architectural checks | Local + GitHub Actions CI (`ubuntu` & `windows`, Python `3.11` & `3.12`) | **177/177 Gateway + 8/8 TaskFlow reference + 3/3 OpenHands + 4/4 `verify_system.py` PASSED (`0` errors)** |
+| **Full Regression Suite** | End-to-end re-execution across Gateway (with real Docker sandbox), TaskFlow reference project, OpenHands, JS syntax, Python bytecode, and architectural checks | Local Windows + Docker Desktop WSL2 & GitHub Actions CI (`ubuntu` & `windows`, Python `3.11` & `3.12`) | **185/185 Gateway + 8/8 TaskFlow reference + 3/3 OpenHands + 4/4 `verify_system.py` PASSED (`0` errors)** |
 
 ---
 
@@ -97,7 +100,7 @@ AI-OS provides 14 distinct specialist agents with independent execution contexts
 9. `integration_engineer_agent` — Frontend/backend API contract & JS syntax verification
 10. `ai_engineer_agent` — Local LLM & inference budget specification
 11. `data_analyst_agent` — CSV validation, reproducible statistics, correlations, & SVG visualizations
-12. `qa_engineer_agent` — Automated `pytest` authoring & allowlisted subprocess test execution (application-level containment, no OS sandbox)
+12. `qa_engineer_agent` — Automated `pytest` authoring & isolated Docker container test execution (fail-closed)
 13. `security_reviewer_agent` — Independent Python AST static security scanning & deliverable review
 14. `technical_writer_agent` — Consolidated Markdown deliverable report authoring
 
@@ -149,7 +152,22 @@ uv sync --project services/openhands --frozen          # requires Python 3.12+
 # uv sync --project services/openhands --frozen --extra openhands
 ```
 
-### Docker (Locked Runtime Build)
+### Docker Container Sandbox Setup on Windows (Docker Desktop + WSL2)
+
+Generated code and test execution require Docker with Linux containers. Without Docker, execution fails closed with a clear error while the rest of AI-OS stays operational.
+
+1. Enable **WSL2** (`wsl --install` in an elevated PowerShell, then reboot if prompted).
+2. Install and start **Docker Desktop for Windows** with the **WSL 2 based engine** enabled (`Settings -> General -> Use the WSL 2 based engine`).
+3. Verify the Docker daemon is reachable and build the hardened sandbox image once:
+
+```powershell
+docker info --format "{{.ServerVersion}}"
+docker build -f Dockerfile.sandbox -t ai-os-sandbox:latest .
+```
+
+Optional environment variable: set `AI_OS_SANDBOX_IMAGE` if you tag the sandbox image differently (defaults to `ai-os-sandbox:latest`).
+
+### Docker (Locked Gateway Runtime Build)
 
 ```powershell
 docker build -t ai-os-gateway .

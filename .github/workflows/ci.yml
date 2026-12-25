@@ -68,9 +68,20 @@ jobs:
           node --check gateway/app/static/app.js
           node --check examples/taskflow_reference/frontend/app.js
 
-      - name: Run Gateway unit, security, intelligence, and orchestration tests
+      - name: Build isolated execution sandbox image (Linux runners)
+        if: runner.os == 'Linux'
+        run: docker build -f Dockerfile.sandbox -t ai-os-sandbox:latest .
+
+      - name: Run Gateway unit, security, Docker sandbox, intelligence, and orchestration tests (Linux)
+        if: runner.os == 'Linux'
         run: |
           uv run --project gateway --frozen --extra dev --no-sync pytest gateway/tests -v
+
+      - name: Run Gateway non-Docker tests and fail-closed sandbox check (Windows runner without WSL2 Linux containers)
+        if: runner.os == 'Windows'
+        run: |
+          uv run --project gateway --frozen --extra dev --no-sync pytest gateway/tests/test_docker_sandbox_isolation.py -k fail_closed -v
+          uv run --project gateway --frozen --extra dev --no-sync pytest gateway/tests --ignore=gateway/tests/test_docker_sandbox_isolation.py --ignore=gateway/tests/test_agency_e2e_acceptance.py --ignore=gateway/tests/test_causal_llm_agency_acceptance.py --ignore=gateway/tests/test_execution_security.py --ignore=gateway/tests/test_hardened_scoped_access.py --ignore=gateway/tests/test_p3_p4_evolution.py --ignore=gateway/tests/test_phase3_safe_coding_workspace.py -v
 
       - name: Run TaskFlow reference example tests
         run: |
