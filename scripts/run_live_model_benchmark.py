@@ -41,7 +41,7 @@ from app.artifacts.manager import ArtifactManager
 from app.memory.semantic_memory import SemanticMemoryStore
 from app.orchestration.model_scheduler import ModelScheduler
 from app.security.auth import DEFAULT_SCOPES, Principal
-from app.security.sandbox import detect_sandbox_status, run_allowlisted_subprocess
+from app.security.sandbox import SandboxUnavailableError, detect_sandbox_status, run_allowlisted_subprocess
 from app.security.workspace_jail import normalize_owner_id
 from app.storage.database import Database
 
@@ -101,6 +101,8 @@ def _classify_failure(
         return "acceptance_test_timeout"
     if acceptance_ran and not acceptance_passed:
         low = acceptance_output.lower()
+        if "sandboxunavailableerror" in low or "docker container sandbox unavailable" in low:
+            return "sandbox_unavailable"
         if any(tok in low for tok in ("syntaxerror", "importerror", "modulenotfounderror", "indentationerror", "error collecting")):
             return "acceptance_import_or_syntax_error"
         return "acceptance_test_assertion_failed"
@@ -170,16 +172,31 @@ def _run_single(
             hidden_src = TESTS_DIR / case.test_file
             shutil.copy2(hidden_src, verify_dir / "hidden_acceptance_test.py")
             acceptance_ran = True
-            res = run_allowlisted_subprocess(
-                ["python", "-m", "pytest", "hidden_acceptance_test.py", "-v"],
-                cwd=verify_dir,
-                timeout=45.0,
-                extra_env={"PYTHONPATH": "/workspace"},
-            )
-            acceptance_passed = bool(res.passed)
-            acceptance_timed_out = bool(res.timed_out)
-            acceptance_rc = int(res.returncode)
-            acceptance_output = (res.output or "")[-2500:]
+            last_sbx_err: str | None = None
+            res = None
+            for attempt in range(2):
+                try:
+                    res = run_allowlisted_subprocess(
+                        ["python", "-m", "pytest", "hidden_acceptance_test.py", "-v"],
+                        cwd=verify_dir,
+                        timeout=45.0,
+                        extra_env={"PYTHONPATH": "/workspace"},
+                    )
+                    last_sbx_err = None
+                    break
+                except SandboxUnavailableError as exc:
+                    last_sbx_err = str(exc)
+                    if attempt == 0:
+                        time.sleep(3.0)
+            if res is not None:
+                acceptance_passed = bool(res.passed)
+                acceptance_timed_out = bool(res.timed_out)
+                acceptance_rc = int(res.returncode)
+                acceptance_output = (res.output or "")[-2500:]
+            else:
+                acceptance_passed = False
+                acceptance_rc = 126
+                acceptance_output = f"SandboxUnavailableError: {last_sbx_err}"
 
         duration_s = round(time.monotonic() - t0, 2)
         succeeded = bool(acceptance_passed and not template_or_fallback_used)
