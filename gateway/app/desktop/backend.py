@@ -230,6 +230,38 @@ class DesktopBackend(ABC):
         """Navigate an isolated browser window to a validated URL."""
         raise DesktopBackendUnavailableError("Browser navigation is not implemented by this backend.")
 
+    def move_mouse(self, coords: tuple[int, int]) -> dict[str, Any]:
+        """Move pointer to physical screen coordinates."""
+        raise DesktopBackendUnavailableError("move_mouse is not implemented by this backend.")
+
+    def double_click(self, element_id: str | None = None, coords: tuple[int, int] | None = None) -> dict[str, Any]:
+        """Double-click an element or coordinates."""
+        raise DesktopBackendUnavailableError("double_click is not implemented by this backend.")
+
+    def right_click(self, element_id: str | None = None, coords: tuple[int, int] | None = None) -> dict[str, Any]:
+        """Right-click an element or coordinates."""
+        raise DesktopBackendUnavailableError("right_click is not implemented by this backend.")
+
+    def drag_drop(self, start: tuple[int, int], end: tuple[int, int], duration_s: float = 0.25) -> dict[str, Any]:
+        """Drag from start (x, y) to end (x, y)."""
+        raise DesktopBackendUnavailableError("drag_drop is not implemented by this backend.")
+
+    def move_window(self, window_id: str, x: int, y: int) -> WindowInfo:
+        """Move a window to (x, y)."""
+        raise DesktopBackendUnavailableError("move_window is not implemented by this backend.")
+
+    def resize_window(self, window_id: str, width: int, height: int) -> WindowInfo:
+        """Resize a window to (width, height)."""
+        raise DesktopBackendUnavailableError("resize_window is not implemented by this backend.")
+
+    def minimize_window(self, window_id: str) -> bool:
+        """Minimize the specified window."""
+        raise DesktopBackendUnavailableError("minimize_window is not implemented by this backend.")
+
+    def maximize_window(self, window_id: str) -> bool:
+        """Maximize the specified window."""
+        raise DesktopBackendUnavailableError("maximize_window is not implemented by this backend.")
+
     def cancel_pending_inputs(self) -> int:
         """Immediately abort queued/in-flight keyboard or mouse input operations."""
         return 0
@@ -585,3 +617,68 @@ class MockDesktopBackend(DesktopBackend):
             win.title = f"Isolated Browser - {domain}"
             self.action_log.append({"action": "browser_navigate", "window_id": window_id, "domain": domain})
             return win
+
+    def move_mouse(self, coords: tuple[int, int]) -> dict[str, Any]:
+        self._wait_or_cancel()
+        rec = {"action": "move_mouse", "coords": [int(coords[0]), int(coords[1])]}
+        self.action_log.append(rec)
+        return rec
+
+    def double_click(self, element_id: str | None = None, coords: tuple[int, int] | None = None) -> dict[str, Any]:
+        res = self.click(element_id=element_id, coords=coords)
+        rec = {**res, "action": "double_click"}
+        self.action_log.append(rec)
+        return rec
+
+    def right_click(self, element_id: str | None = None, coords: tuple[int, int] | None = None) -> dict[str, Any]:
+        res = self.click(element_id=element_id, coords=coords)
+        rec = {**res, "action": "right_click"}
+        self.action_log.append(rec)
+        return rec
+
+    def drag_drop(self, start: tuple[int, int], end: tuple[int, int], duration_s: float = 0.25) -> dict[str, Any]:
+        self._wait_or_cancel()
+        rec = {"action": "drag_drop", "start": list(start), "end": list(end), "duration_s": float(duration_s)}
+        self.action_log.append(rec)
+        return rec
+
+    def move_window(self, window_id: str, x: int, y: int) -> WindowInfo:
+        self._wait_or_cancel()
+        with self._lock:
+            if window_id not in self._windows:
+                raise KeyError(f"Window '{window_id}' not found.")
+            w = self._windows[window_id]
+            w.bounds["x"] = int(x)
+            w.bounds["y"] = int(y)
+            self.action_log.append({"action": "move_window", "window_id": window_id, "x": int(x), "y": int(y)})
+            return w
+
+    def resize_window(self, window_id: str, width: int, height: int) -> WindowInfo:
+        self._wait_or_cancel()
+        with self._lock:
+            if window_id not in self._windows:
+                raise KeyError(f"Window '{window_id}' not found.")
+            w = self._windows[window_id]
+            w.bounds["width"] = max(100, int(width))
+            w.bounds["height"] = max(100, int(height))
+            self.action_log.append({"action": "resize_window", "window_id": window_id, "width": w.bounds["width"], "height": w.bounds["height"]})
+            return w
+
+    def minimize_window(self, window_id: str) -> bool:
+        self._wait_or_cancel()
+        with self._lock:
+            if window_id not in self._windows:
+                raise KeyError(f"Window '{window_id}' not found.")
+            self._windows[window_id].is_active = False
+            self.action_log.append({"action": "minimize_window", "window_id": window_id})
+            return True
+
+    def maximize_window(self, window_id: str) -> bool:
+        self._wait_or_cancel()
+        with self._lock:
+            if window_id not in self._windows:
+                raise KeyError(f"Window '{window_id}' not found.")
+            w = self._windows[window_id]
+            w.bounds = {"x": 0, "y": 0, "width": 1920, "height": 1080}
+            self.action_log.append({"action": "maximize_window", "window_id": window_id})
+            return True
