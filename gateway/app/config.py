@@ -113,8 +113,9 @@ class GatewaySettings:
         )
         self.rate_limit_rpm: int = _env_int("AI_OS_RATE_LIMIT_RPM", 60, minimum=1, maximum=10_000)
 
-        # Execution security
-        self.sandbox_mode: str = os.getenv("AI_OS_SANDBOX_MODE", "restricted").strip().lower()
+        # Execution security (fail-closed Docker container sandbox by default)
+        self.sandbox_mode: str = os.getenv("AI_OS_SANDBOX_MODE", "docker").strip().lower()
+        self.sandbox_image: str = os.getenv("AI_OS_SANDBOX_IMAGE", "ai-os-sandbox:latest").strip() or "ai-os-sandbox:latest"
         self.allow_unrestricted_execution: bool = _env_bool(
             "AI_OS_ALLOW_UNRESTRICTED_EXECUTION", default=False
         )

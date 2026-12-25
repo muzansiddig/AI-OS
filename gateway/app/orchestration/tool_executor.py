@@ -1531,31 +1531,25 @@ class LocalToolExecutor:
         args: JsSyntaxArgs,
         *,
         principal: Principal,
+        cancel_event: threading.Event | None = None,
         **_: Any,
     ) -> tuple[dict[str, Any], dict | None]:
-        import shutil, subprocess
-        from app.security.sandbox import scrubbed_environment
+        from app.security.sandbox import run_js_syntax_check
 
         target = self.jail.resolve_owner_path(principal.owner_id, args.path)
         if not target.is_file():
             raise FileNotFoundError(f"JavaScript file not found: {args.path}")
-        node_bin = shutil.which("node")
-        if not node_bin:
-            return {"valid": False, "error": "node_not_installed", "path": args.path}, None
-        proc = subprocess.run(
-            [node_bin, "--check", str(target)],
-            cwd=target.parent,
-            capture_output=True,
-            text=True,
+        res = run_js_syntax_check(
+            target_file=target,
+            workspace_root=target.parent,
             timeout=15.0,
-            shell=False,
-            env=scrubbed_environment(self.workspace_root),
+            cancel_event=cancel_event,
         )
         return {
             "path": target.relative_to(self.workspace_root).as_posix(),
-            "valid": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "stderr": (proc.stderr or "")[:2000],
+            "valid": res.passed,
+            "returncode": res.returncode,
+            "stderr": (res.stderr or res.output or "")[:2000],
         }, None
 
     def _tool_dependency_inspect(

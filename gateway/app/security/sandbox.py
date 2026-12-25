@@ -20,6 +20,14 @@ from pathlib import Path
 
 from app.config import settings
 from app.memory.sanitizer import sanitize_memory_text
+from app.security.sandbox_runner import (
+    DockerSandboxRunner,
+    SandboxExecutionSpec,
+    SandboxRunner,
+    SandboxUnavailableError,
+    get_sandbox_runner,
+    set_sandbox_runner,
+)
 from app.security.workspace_jail import WorkspaceJail, WorkspaceViolation, is_protected_relative_path
 
 MAX_OUTPUT_CHARS = 20_000
@@ -233,47 +241,8 @@ def detect_process_privilege_posture() -> dict[str, object]:
 
 
 def detect_sandbox_status() -> SandboxStatus:
-    """Report honestly whether OS-level sandboxing is actually enforceable in this environment."""
-    requested_mode = settings.sandbox_mode
-    if requested_mode == "docker":
-        docker_bin = shutil.which("docker")
-        if docker_bin:
-            try:
-                proc = subprocess.run(
-                    [docker_bin, "info", "--format", "{{.ServerVersion}}"],
-                    capture_output=True,
-                    text=True,
-                    timeout=3.0,
-                    shell=False,
-                )
-                if proc.returncode == 0 and proc.stdout.strip():
-                    return SandboxStatus(
-                        mode="docker",
-                        os_sandbox_enforced=True,
-                        unrestricted_execution_enabled=False,
-                        backend=f"docker:{proc.stdout.strip()}",
-                        notes="Docker daemon reachable; container isolation available.",
-                    )
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        return SandboxStatus(
-            mode="restricted",
-            os_sandbox_enforced=False,
-            unrestricted_execution_enabled=False,
-            backend="restricted_subprocess",
-            notes="Docker requested but daemon unreachable; fell back to restricted allowlisted mode with unrestricted execution disabled.",
-        )
-
-    return SandboxStatus(
-        mode="restricted",
-        os_sandbox_enforced=False,
-        unrestricted_execution_enabled=False,
-        backend="restricted_subprocess",
-        notes=(
-            "Application-level workspace jail, scrubbed environment, and strict command allowlist active. "
-            "No OS container sandbox verified; unrestricted host shell/code execution is disabled."
-        ),
-    )
+    """Report honestly whether OS-level container sandboxing is enforceable in this environment."""
+    return get_sandbox_runner().status()
 
 
 def scrubbed_environment(workspace: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -356,6 +325,42 @@ def validate_allowlisted_test_command(command: list[str], workspace_root: Path) 
     return normalized_cmd
 
 
+def validate_allowlisted_js_check_command(target_file: Path, workspace_root: Path) -> list[str]:
+    """Validate a read-only `node --check <file>` command strictly inside workspace_root."""
+    jail = WorkspaceJail(workspace_root)
+    try:
+        resolved = jail.resolve_path(str(target_file))
+    except WorkspaceViolation as exc:
+        raise CommandPolicyError(str(exc)) from exc
+    if not resolved.is_file():
+        raise FileNotFoundError(f"JavaScript file not found: {target_file}")
+    rel_posix = resolved.relative_to(Path(workspace_root).resolve()).as_posix()
+    if is_protected_relative_path(rel_posix):
+        raise CommandPolicyError(f"Protected path not permitted for JS syntax check: '{rel_posix}'.")
+    return ["node", "--check", rel_posix]
+
+
+def run_js_syntax_check(
+    target_file: Path,
+    workspace_root: Path,
+    timeout: float = 15.0,
+    cancel_event: threading.Event | None = None,
+) -> SubprocessResult:
+    """Validate JavaScript syntax inside the isolated Docker container sandbox (read-only mount)."""
+    resolved_ws = Path(workspace_root).resolve()
+    cmd = validate_allowlisted_js_check_command(target_file, resolved_ws)
+    return get_sandbox_runner().run(
+        SandboxExecutionSpec(
+            command=cmd,
+            workspace_dir=resolved_ws,
+            timeout=timeout,
+            max_memory_mb=256,
+            read_only_workspace=True,
+            cancel_event=cancel_event,
+        )
+    )
+
+
 def run_allowlisted_subprocess(
     command: list[str],
     cwd: Path,
@@ -366,14 +371,29 @@ def run_allowlisted_subprocess(
     max_memory_mb: int = 512,
     cancel_event: threading.Event | None = None,
 ) -> SubprocessResult:
-    """Execute a validated subprocess with shell=False, scrubbed env, timeout, cooperative cancel, output redaction, and Windows JobObject cap."""
+    """Execute a validated command: generated/user code ALWAYS runs inside the fail-closed SandboxRunner (Docker).
+
+    Only internal repository git inspection (`allow_internal_git=True` with `command[0] == 'git'`)
+    runs directly on the host repository. All allowlisted test/compile commands execute strictly
+    inside the isolated container via `get_sandbox_runner()`, refusing execution if Docker is unavailable.
+    """
     resolved_cwd = Path(cwd).resolve()
-    if allow_internal_git:
-        if not command or command[0] != "git":
-            raise CommandPolicyError("allow_internal_git only permits internal git inspection.")
-        exec_cmd = list(command)
-    else:
+    if not allow_internal_git:
         exec_cmd = validate_allowlisted_test_command(command, resolved_cwd)
+        return get_sandbox_runner().run(
+            SandboxExecutionSpec(
+                command=exec_cmd,
+                workspace_dir=resolved_cwd,
+                timeout=timeout,
+                max_memory_mb=max_memory_mb,
+                extra_env=dict(extra_env or {}),
+                cancel_event=cancel_event,
+            )
+        )
+
+    if not command or command[0] != "git":
+        raise CommandPolicyError("allow_internal_git only permits internal git inspection.")
+    exec_cmd = list(command)
 
     display = subprocess.list2cmdline(exec_cmd)
     if cancel_event is not None and cancel_event.is_set():

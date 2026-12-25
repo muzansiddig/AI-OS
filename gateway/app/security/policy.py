@@ -272,16 +272,16 @@ class PolicyEngine:
                 self._audit(principal, tool_name, decision, request_id)
                 return decision
 
-        # Layer 5: Unrestricted host execution gate
+        # Layer 5: Unrestricted host execution gate (always blocked unless OS sandbox AND unrestricted flag are enabled)
         if arguments.get("unrestricted") is True or tool_name == "host_shell":
             sandbox = detect_sandbox_status()
-            if not sandbox.os_sandbox_enforced:
+            if not sandbox.os_sandbox_enforced or not sandbox.unrestricted_execution_enabled:
                 decision = PolicyDecision(
                     allowed=False,
                     requires_approval=False,
                     reason=(
-                        "Unrestricted host execution is disabled because no OS-enforced sandbox "
-                        "is available in this environment."
+                        "Unrestricted host execution is disabled by policy; generated code must run "
+                        "through the allowlisted container sandbox."
                     ),
                     code="sandbox_required",
                     effect=PolicyEffect.DENY,

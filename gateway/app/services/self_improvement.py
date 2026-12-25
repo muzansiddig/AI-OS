@@ -650,7 +650,7 @@ class SelfImprovementEngine:
             command,
             cwd=cwd,
             timeout=timeout,
-            extra_env={"AI_OS_ASSISTED": "1", "AI_OS_REPOSITORY": str(cwd)},
+            extra_env={"AI_OS_ASSISTED": "1"},
         )
         return CommandResult(res.command, res.returncode, res.output, res.timed_out)
 
