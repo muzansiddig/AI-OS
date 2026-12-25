@@ -310,5 +310,72 @@ class VerificationEngine:
             defects=defects,
         )
 
+    @staticmethod
+    def verify_spreadsheet_artifact(
+        path: Path,
+        *,
+        expected_sheet: str | None = None,
+        min_data_rows: int = 1,
+        required_columns: list[str] | None = None,
+        agent_reported: bool = True,
+        tool_reported: bool = True,
+    ) -> VerificationReport:
+        """Independently open and validate a generated .xlsx workbook using openpyxl."""
+        checks: list[dict[str, Any]] = []
+        defects: list[str] = []
+
+        if not path.is_file():
+            return VerificationReport(
+                "spreadsheet",
+                agent_reported,
+                tool_reported,
+                False,
+                [{"check": "file_exists", "passed": False, "path": str(path)}],
+                [f"Spreadsheet file not found: {path.name}"],
+            )
+        try:
+            import openpyxl  # type: ignore[import-untyped]
+
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+            sheet_names = list(wb.sheetnames)
+            checks.append({"check": "valid_xlsx_workbook", "passed": True, "sheets": sheet_names})
+            ws = wb[expected_sheet] if (expected_sheet and expected_sheet in wb.sheetnames) else wb.active
+            if expected_sheet and expected_sheet not in wb.sheetnames:
+                defects.append(f"Expected worksheet '{expected_sheet}' missing (found {sheet_names}).")
+            rows = list(ws.iter_rows(values_only=True)) if ws is not None else []
+            wb.close()
+        except Exception as exc:
+            return VerificationReport(
+                "spreadsheet",
+                agent_reported,
+                tool_reported,
+                False,
+                [{"check": "valid_xlsx_workbook", "passed": False}],
+                [f"Failed to read Excel workbook '{path.name}': {exc}"],
+            )
+
+        headers = [str(c or "").strip() for c in (rows[0] if rows else [])]
+        data_rows = [r for r in rows[1:] if any(cell is not None and str(cell).strip() != "" for cell in r)]
+        row_ok = len(data_rows) >= min_data_rows
+        checks.append({"check": "min_data_rows", "passed": row_ok, "data_rows": len(data_rows), "required": min_data_rows})
+        if not row_ok:
+            defects.append(f"Spreadsheet has {len(data_rows)} data row(s); expected at least {min_data_rows}.")
+
+        header_low = {h.lower() for h in headers}
+        for col in required_columns or []:
+            present = col.strip().lower() in header_low
+            checks.append({"check": f"column:{col}", "passed": present})
+            if not present:
+                defects.append(f"Spreadsheet missing required column header '{col}' (found {headers}).")
+
+        return VerificationReport(
+            target_type="spreadsheet",
+            agent_reported_success=agent_reported,
+            tool_reported_success=tool_reported,
+            independently_verified=(len(defects) == 0),
+            checks=checks,
+            defects=defects,
+        )
+
 
 verification_engine = VerificationEngine()
