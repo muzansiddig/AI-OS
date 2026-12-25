@@ -1725,3 +1725,63 @@ def get_desktop_session_events(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except OwnershipError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# Computer Use Engine Endpoints (Hardware, Model Registry, Checkpoints)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/computer-use/status")
+def computer_use_status(principal: Principal = Depends(require_principal("chat"))):
+    from app.computer_use.models.registry import model_capability_registry
+    from app.computer_use.models.resource_manager import resource_manager
+
+    model_capability_registry.refresh_from_ollama(timeout=1.5)
+    report = resource_manager.status_report()
+    report["desktop_capabilities"] = desktop_controller.capabilities()
+    return report
+
+
+@app.get("/computer-use/models")
+def computer_use_models(
+    installed_only: bool = False,
+    vision_only: bool = False,
+    task: str | None = None,
+    principal: Principal = Depends(require_principal("chat")),
+):
+    from app.computer_use.models.registry import model_capability_registry
+
+    model_capability_registry.refresh_from_ollama(timeout=1.5)
+    return {
+        "models": model_capability_registry.list_models(
+            installed_only=installed_only,
+            vision_only=vision_only,
+            task=task,
+        )
+    }
+
+
+@app.get("/computer-use/checkpoints")
+def list_computer_use_checkpoints(
+    limit: int = 25,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    from app.computer_use.loop.checkpoints import CheckpointStore
+
+    store = CheckpointStore(database=db)
+    return {"checkpoints": store.list_for_owner(principal.owner_id, limit=limit)}
+
+
+@app.get("/computer-use/checkpoints/{task_id}")
+def get_computer_use_checkpoint(
+    task_id: str,
+    principal: Principal = Depends(require_principal("tasks")),
+):
+    from app.computer_use.loop.checkpoints import CheckpointStore
+
+    store = CheckpointStore(database=db)
+    chk = store.load(principal.owner_id, task_id)
+    if chk is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Checkpoint '{task_id}' not found.")
+    return chk.to_dict()
