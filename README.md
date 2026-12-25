@@ -162,7 +162,7 @@ docker run --rm -p 8000:8000 ai-os-gateway
 ```powershell
 uv sync --project gateway --frozen --extra dev
 uv run --project gateway --frozen --extra dev --no-sync python -m ruff check --select E9,F63,F7,F82 gateway services scripts examples
-uv run --project gateway --frozen --extra dev --no-sync python -m compileall -q gateway services scripts examples
+uv run --project gateway --frozen --extra dev --no-sync python -m compileall -q -x "[/\\]\.venv[/\\]" gateway services scripts examples
 uv run --project gateway --frozen --extra dev --no-sync python -m pip_audit --progress-spinner off
 node --check gateway/app/static/app.js
 node --check examples/taskflow_reference/frontend/app.js
