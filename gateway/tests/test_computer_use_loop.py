@@ -7,7 +7,13 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
+
+pytest.importorskip("PIL")
+pytest.importorskip("cv2")
+pytest.importorskip("rapidocr_onnxruntime")
+pytest.importorskip("openpyxl")
 from PIL import Image, ImageDraw, ImageFont
 
 from app.computer_use.adapters.os_windows import WindowsOSAdapter

@@ -7,11 +7,16 @@ import io
 import json
 import time
 
+import pytest
+
+PIL = pytest.importorskip("PIL")
+pytest.importorskip("cv2")
+pytest.importorskip("rapidocr_onnxruntime")
 from PIL import Image, ImageDraw, ImageFont
 
 from app.computer_use.models.registry import ModelCapabilityRegistry
 from app.computer_use.models.resource_manager import ResourceManager
-from app.computer_use.perception.capture import ScreenCaptureEngine
+from app.computer_use.perception.capture import ScreenCaptureEngine, ScreenCaptureUnavailableError
 from app.computer_use.perception.engine import ComputerPerceptionEngine
 from app.computer_use.perception.grounding import VisualGrounder
 from app.computer_use.perception.ocr import OCREngine
@@ -83,14 +88,21 @@ def _make_frame(png_bytes: bytes, *, width: int = 800, height: int = 500, scale:
 
 
 def test_real_screen_capture_monitors_and_physical_coord_mapping() -> None:
-    cap = ScreenCaptureEngine()
-    monitors = cap.list_monitors()
-    assert len(monitors) >= 1
-    primary = monitors[0]
-    assert primary.width >= 320 and primary.height >= 240
-    assert primary.dpi_scale >= 0.5
+    # Deterministic coordinate scaling check (always runs, even on locked/headless hosts)
+    scaled_frame = _make_frame(_render_ui_image(), width=640, height=400, scale=2.0)
+    assert scaled_frame.to_physical_coords(320, 200) == (640, 400)
 
-    frame = cap.capture(monitor_id=1, max_width=640, image_format="PNG")
+    cap = ScreenCaptureEngine()
+    try:
+        monitors = cap.list_monitors()
+        assert len(monitors) >= 1
+        primary = monitors[0]
+        assert primary.width >= 320 and primary.height >= 240
+        assert primary.dpi_scale >= 0.5
+
+        frame = cap.capture(monitor_id=1, max_width=640, image_format="PNG")
+    except ScreenCaptureUnavailableError as exc:
+        pytest.skip(f"Live screen capture unavailable (locked/headless display): {exc}")
     assert frame.image_bytes.startswith(b"\x89PNG")
     assert frame.width <= 640
     assert frame.original_width == primary.width

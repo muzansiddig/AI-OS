@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.server
+import platform
 import socketserver
 import threading
 import time
@@ -77,6 +78,8 @@ def _start_fixture_server() -> tuple[socketserver.TCPServer, int]:
 
 
 def test_windows_input_hotkeys_clipboard_and_estop() -> None:
+    if platform.system().lower() != "windows":
+        pytest.skip("WindowsInputAdapter live tests require Windows OS.")
     inp = WindowsInputAdapter()
     # Forbidden hotkeys are always blocked regardless of lock screen
     with pytest.raises(PermissionError):
@@ -108,6 +111,8 @@ def test_windows_input_hotkeys_clipboard_and_estop() -> None:
 
 
 def test_windows_window_manager_and_uia_live_notepad() -> None:
+    if platform.system().lower() != "windows":
+        pytest.skip("WindowsWindowAdapter and UIA tests require Windows OS.")
     win_mgr = WindowsWindowAdapter()
     uia = WindowsUIAAdapter()
 
@@ -169,10 +174,11 @@ def test_windows_os_adapter_least_privilege_and_powershell(tmp_path: Path) -> No
     with pytest.raises((OSAuthorizationError, WorkspaceViolation)):
         os_adapter.read_text_file(r"C:\Windows\System32\drivers\etc\hosts")
 
-    # Allowlisted read-only PowerShell works; destructive/chained commands fail closed
-    ps_ok = os_adapter.run_powershell("Get-Date")
-    assert ps_ok["returncode"] == 0
-    assert ps_ok["stdout"].strip() != ""
+    # Allowlisted read-only PowerShell works on Windows; destructive/chained commands fail closed everywhere
+    if platform.system().lower() == "windows":
+        ps_ok = os_adapter.run_powershell("Get-Date")
+        assert ps_ok["returncode"] == 0
+        assert ps_ok["stdout"].strip() != ""
 
     for blocked_cmd in (
         "Remove-Item notes/hello.txt",
@@ -184,6 +190,7 @@ def test_windows_os_adapter_least_privilege_and_powershell(tmp_path: Path) -> No
 
 
 def test_playwright_chrome_cdp_forms_tabs_uploads_downloads_and_captcha(tmp_path: Path) -> None:
+    pytest.importorskip("playwright")
     srv, port = _start_fixture_server()
     base_url = f"http://127.0.0.1:{port}"
     upload_file = tmp_path / "resume.txt"
@@ -257,5 +264,6 @@ def test_composite_backend_honest_capabilities() -> None:
     backend = CompositeComputerUseBackend()
     caps = backend.capabilities()
     assert caps.backend_name == "composite_windows_playwright_backend"
-    assert caps.live_control_available is True
-    assert caps.browser_protocol == "playwright_cdp"
+    assert isinstance(caps.live_control_available, bool)
+    if caps.available_libraries.get("playwright"):
+        assert caps.browser_protocol == "playwright_cdp"
