@@ -192,6 +192,33 @@ uv run --project gateway --frozen --extra dev --no-sync python scripts/verify_sy
 uv run --project gateway --frozen --extra dev --no-sync python scripts/benchmark_local.py
 ```
 
+## Computer Use Engine (Optional `--extra computer-use`)
+
+AI-OS includes a modular, locally powered Computer Use Engine (`gateway/app/computer_use/`) built on top of the existing `DesktopAutomationController`, `PolicyEngine`, `DecisionEngine`, and SQLite persistence:
+
+- **Perception Engine:** Multi-monitor DPI-aware `mss` capture, `RapidOCR` ONNX text localization with LRU frame caching, OpenCV state diffing / modal popup / challenge detection, and tiered semantic → OCR → optional local VLM grounding.
+- **Interaction Adapters:** Native Windows Win32 `SendInput` + clipboard, Win32 window manager, COM-isolated Windows UI Automation (`pywinauto`), least-privilege Windows OS adapter, unified `Playwright` + Chromium CDP browser adapter (Chrome / Edge / Firefox), `.xlsx` spreadsheet builder (`openpyxl`), and `.eml` local draft creator.
+- **Strategy, Safety & Recovery:** Dynamic `InteractionStrategyEngine` (UIA → DOM/CDP → App/OS API → OCR → VLM → Coords with mid-task switching), 4-tier `ActionSafetyClassifier`, `ClosedLoopComputerUseRunner`, `RecoveryAgent`, and SQLite `CheckpointStore`.
+
+```powershell
+# Install optional Computer Use dependencies from gateway/uv.lock
+uv sync --project gateway --frozen --extra dev --extra computer-use
+
+# Run Computer Use unit & integration tests
+uv run --project gateway --frozen --extra dev --extra computer-use --no-sync pytest gateway/tests/test_computer_use_*.py -v
+
+# Run 15-category benchmark & Real-World Acceptance Tests A–E
+uv run --project gateway --frozen --extra dev --extra computer-use --no-sync python scripts/run_computer_use_benchmark.py
+uv run --project gateway --frozen --extra dev --extra computer-use --no-sync python scripts/computer_use_acceptance_tests.py
+```
+
+### Computer Use Documentation
+- [Computer Use Architecture, Audit & File Manifest](docs/COMPUTER_USE_ARCHITECTURE.md)
+- [Benchmark & Hardware Compatibility Report](docs/COMPUTER_USE_BENCHMARK.md) ([raw JSON](docs/computer_use_benchmark_results.json))
+- [Final Real-World Acceptance Report (Tests A–E)](docs/COMPUTER_USE_ACCEPTANCE_REPORT.md) ([raw JSON](docs/computer_use_acceptance_results.json))
+- [Installation, Configuration, Troubleshooting & Developer Guide](docs/COMPUTER_USE_GUIDE.md)
+- [Live Local Model Software Benchmark](docs/BENCHMARK.md)
+
 ---
 
 ## Author & License
