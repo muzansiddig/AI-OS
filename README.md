@@ -103,15 +103,15 @@ AI-OS provides 14 distinct specialist agents with independent execution contexts
 
 ---
 
-## Windows Installation, Startup & Shutdown
+## Installation, Startup & Shutdown (Reproducible `uv` Lockfiles)
 
-Prerequisites: Windows 10/11, Python 3.11+, Node.js 22+, Ollama (`ollama pull qwen3:8b`).
+Each component (`gateway/` and each service under `services/`) maintains its own independent `pyproject.toml` and `uv.lock`. Heavy optional SDKs (`browser-use`, `crewai`, `open-interpreter`, `openhands-sdk`) are **not** installed unless explicitly requested via `--extra`.
+
+Prerequisites: Python 3.11+ (`3.12+` required for `services/openhands`), [`uv`](https://docs.astral.sh/uv/), Node.js 22+, Ollama (`ollama pull qwen3:8b`).
 
 ```powershell
-# 1. Setup virtual environment and install dependencies
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install fastapi httpx pydantic python-dotenv pyyaml uvicorn pytest psutil
+# 1. Install Gateway + dev/test tools from gateway/uv.lock (one command on a clean machine)
+uv sync --project gateway --frozen --extra dev
 
 # 2. Configure secrets
 copy .env.example .env
@@ -120,29 +120,58 @@ copy .env.example .env
 # 3. Start Ollama
 ollama serve
 
-# 4. Start AI-OS Gateway (use .cmd wrapper if PowerShell ExecutionPolicy is Restricted)
-.\scripts\start_aios.cmd
-# Or with PowerShell bypass:
-# powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_aios.ps1 -WithAgents
+# 4. Start AI-OS Gateway from the locked environment
+uv run --project gateway --frozen --no-sync uvicorn app.main:app --app-dir gateway --host 127.0.0.1 --port 8000
+# Or on Windows with helper scripts (activate gateway\.venv\Scripts\Activate.ps1 first):
+# .\scripts\start_aios.cmd
 
 # 5. Open the Operations Dashboard
 # http://127.0.0.1:8000/ui
 
-# 6. Clean shutdown
+# 6. Clean shutdown (when using start_aios.cmd)
 .\scripts\stop_aios.cmd
+```
+
+### Optional Service Environments & Heavy SDK Extras
+
+```powershell
+# Core service dependencies only (no heavy SDKs installed):
+uv sync --project services/autogpt --frozen
+uv sync --project services/browser-use --frozen
+uv sync --project services/crewai --frozen
+uv sync --project services/open-interpreter --frozen
+uv sync --project services/openhands --frozen          # requires Python 3.12+
+
+# Opt in to an optional heavy SDK explicitly when needed:
+# uv sync --project services/browser-use --frozen --extra browser
+# uv sync --project services/crewai --frozen --extra crewai
+# uv sync --project services/open-interpreter --frozen --extra interpreter
+# uv sync --project services/openhands --frozen --extra openhands
+```
+
+### Docker (Locked Runtime Build)
+
+```powershell
+docker build -t ai-os-gateway .
+docker run --rm -p 8000:8000 ai-os-gateway
+# Verify: http://127.0.0.1:8000/health -> HTTP 200
 ```
 
 ## Exact Verification & Test Commands
 
 ```powershell
-python -m compileall -q gateway services scripts examples
+uv sync --project gateway --frozen --extra dev
+uv run --project gateway --frozen --extra dev --no-sync python -m ruff check --select E9,F63,F7,F82 gateway services scripts examples
+uv run --project gateway --frozen --extra dev --no-sync python -m compileall -q gateway services scripts examples
+uv run --project gateway --frozen --extra dev --no-sync python -m pip_audit --progress-spinner off
 node --check gateway/app/static/app.js
 node --check examples/taskflow_reference/frontend/app.js
-pytest gateway/tests -v
-pytest examples/taskflow_reference/tests/test_task_app.py -v
-python -m unittest discover -s services/openhands/tests -t services/openhands -v
-python scripts/verify_system.py
-python scripts/benchmark_local.py
+uv run --project gateway --frozen --extra dev --no-sync pytest gateway/tests -v
+uv run --project gateway --frozen --extra dev --no-sync pytest examples/taskflow_reference/tests/test_task_app.py -v
+uv sync --project services/openhands --frozen
+uv run --project services/openhands --frozen --no-sync python -m unittest discover -s services/openhands/tests -t services/openhands -v
+uv run --project gateway --frozen --extra dev --no-sync python scripts/verify_system.py
+uv run --project gateway --frozen --extra dev --no-sync python scripts/benchmark_local.py
 ```
 
 ---
