@@ -299,6 +299,8 @@ class DockerSandboxRunner(SandboxRunner):
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
             "-e",
+            "PYTHONPYCACHEPREFIX=/tmp/pycache",
+            "-e",
             "PYTHONNOUSERSITE=1",
             "-e",
             "HOME=/tmp",
