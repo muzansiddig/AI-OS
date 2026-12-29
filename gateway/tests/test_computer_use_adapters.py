@@ -80,6 +80,7 @@ def _start_fixture_server() -> tuple[socketserver.TCPServer, int]:
 def test_windows_input_hotkeys_clipboard_and_estop() -> None:
     if platform.system().lower() != "windows":
         pytest.skip("WindowsInputAdapter live tests require Windows OS.")
+    pytest.importorskip("pyperclip")
     inp = WindowsInputAdapter()
     # Forbidden hotkeys are always blocked regardless of lock screen
     with pytest.raises(PermissionError):
@@ -113,6 +114,8 @@ def test_windows_input_hotkeys_clipboard_and_estop() -> None:
 def test_windows_window_manager_and_uia_live_notepad() -> None:
     if platform.system().lower() != "windows":
         pytest.skip("WindowsWindowAdapter and UIA tests require Windows OS.")
+    pytest.importorskip("win32con")
+    pytest.importorskip("pywinauto")
     win_mgr = WindowsWindowAdapter()
     uia = WindowsUIAAdapter()
 
