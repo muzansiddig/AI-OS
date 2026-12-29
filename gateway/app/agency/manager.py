@@ -6,10 +6,11 @@ import json
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterator, Literal
 
 from app.agency.schemas import parse_and_validate_manager_plan
 from app.agency.specialists import (
@@ -21,6 +22,8 @@ from app.agency.specialists import (
     template_covers,
 )
 from app.artifacts.manager import ArtifactManager, artifacts as default_artifacts
+from app.evaluation.models import EvaluationInput, VersionContext
+from app.evaluation.suite import EvaluationSuiteRunner
 from app.intelligence.decision_engine import DecisionEngine
 from app.intelligence.verifier import VerificationEngine
 from app.memory.semantic_memory import SemanticMemoryStore, semantic_memory as default_lex_memory
@@ -34,6 +37,27 @@ from app.storage.database import Database, db as default_db
 from app.workspace import WORKSPACE
 
 AgencyType = Literal["auto", "research", "software_engineering", "data_analysis"]
+
+
+class ResourceLockRegistry:
+    """Thread-safe per-resource reentrant lock registry preventing concurrent write races."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[str, threading.RLock] = {}
+
+    @contextmanager
+    def acquire(self, resource_key: str) -> Iterator[None]:
+        with self._guard:
+            lock = self._locks.get(resource_key)
+            if lock is None:
+                lock = threading.RLock()
+                self._locks[resource_key] = lock
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
 
 
 @dataclass
@@ -86,6 +110,7 @@ class AgencyManager:
         self._event_bus: ExecutionEventBus = execution_event_bus
         self._cancel_events: dict[str, threading.Event] = {}
         self._cancel_lock = threading.Lock()
+        self._resource_locks = ResourceLockRegistry()
         self.tool_executor = LocalToolExecutor(
             workspace_root=self._workspace_root,
             database=self._db,
@@ -363,6 +388,19 @@ class AgencyManager:
 
         return None, plan_events
 
+    def get_run_by_idempotency_key(self, owner_id: str, idempotency_key: str) -> dict[str, Any] | None:
+        key = idempotency_key.strip()
+        if not key:
+            return None
+        with self._db.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM agency_runs WHERE owner_id = ? AND idempotency_key = ? LIMIT 1",
+                (owner_id, key),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_run(row)
+
     def run_agency(
         self,
         *,
@@ -373,8 +411,43 @@ class AgencyManager:
         options: dict[str, Any] | None = None,
         fault_injector: FaultInjector | None = None,
         allow_deterministic_fallback: bool = True,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        """Execute a complete multi-agent agency workflow with preflight checks, dynamic LLM planning, and durable SQLite persistence."""
+        """Execute a complete multi-agent agency workflow with idempotency, resource locks, cost tracking, and evaluation."""
+        clean_idem = (idempotency_key or "").strip() or None
+        resource_key = str((options or {}).get("shared_resource_key") or "").strip()
+        lock_key = f"res:{principal.owner_id}:{resource_key}" if resource_key else f"run_default:{principal.owner_id}:{clean_idem or uuid.uuid4().hex}"
+
+        with self._resource_locks.acquire(lock_key):
+            if clean_idem is not None:
+                existing = self.get_run_by_idempotency_key(principal.owner_id, clean_idem)
+                if existing is not None:
+                    return {**existing, "idempotent_replay": True}
+
+            return self._execute_agency_run(
+                principal=principal,
+                objective=objective,
+                session_id=session_id,
+                agency_type=agency_type,
+                options=options,
+                fault_injector=fault_injector,
+                allow_deterministic_fallback=allow_deterministic_fallback,
+                idempotency_key=clean_idem,
+            )
+
+    def _execute_agency_run(
+        self,
+        *,
+        principal: Principal,
+        objective: str,
+        session_id: str | None = None,
+        agency_type: AgencyType = "auto",
+        options: dict[str, Any] | None = None,
+        fault_injector: FaultInjector | None = None,
+        allow_deterministic_fallback: bool = True,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        run_started_at = time.monotonic()
         run_id = f"run_{uuid.uuid4().hex[:12]}"
         sid = session_id or f"sess_{uuid.uuid4().hex[:12]}"
         resolved_type = self.detect_agency_type(objective, agency_type)
@@ -673,10 +746,28 @@ class AgencyManager:
                         remaining.remove(stuck)
                     break
 
+                task_timeout = max(1.0, float((options or {}).get("task_timeout_seconds", 180.0)))
                 if len(ready) > 1:
                     trace_events.append({"event": "parallel_batch_started", "task_ids": [n.task_id for n in ready]})
+                    batch_results = []
                     with ThreadPoolExecutor(max_workers=min(len(ready), 4)) as pool:
-                        batch_results = list(pool.map(execute_node, ready))
+                        futures = [(n, pool.submit(execute_node, n)) for n in ready]
+                        for n, fut in futures:
+                            try:
+                                batch_results.append(fut.result(timeout=task_timeout))
+                            except FuturesTimeoutError:
+                                batch_results.append(
+                                    (
+                                        n,
+                                        AgentResult(
+                                            task_id=n.task_id,
+                                            agent_id=n.agent_id,
+                                            success=False,
+                                            summary=f"Task {n.task_id} timed out after {task_timeout}s",
+                                            error=f"TaskTimeoutError after {task_timeout}s",
+                                        ),
+                                    )
+                                )
                 else:
                     batch_results = [execute_node(ready[0])]
 
@@ -762,6 +853,39 @@ class AgencyManager:
             payload={"completed": list(completed_outputs.keys()), "failed": list(failed_tasks.keys())},
         )
 
+        cost_summary = self._scheduler.cost_report(run_id=run_id)
+        trace_events.append({"event": "cost_summary", **cost_summary})
+
+        run_latency_ms = round((time.monotonic() - run_started_at) * 1000.0, 2)
+        eval_report = EvaluationSuiteRunner(database=self._db).evaluate_and_persist(
+            EvaluationInput(
+                owner_id=principal.owner_id,
+                execution_status=final_state,
+                prompt=objective,
+                response=final_report or f"Agency run {final_state}; completed={list(completed_outputs.keys())}",
+                task_id=run_id,
+                run_id=run_id,
+                trace_id=run_id,
+                expected_tools=[n.agent_id for n in nodes],
+                selected_tools=[res.agent_id for res in completed_outputs.values()],
+                latency_ms=run_latency_ms,
+                prompt_tokens=cost_summary.get("total_prompt_tokens", 0),
+                completion_tokens=cost_summary.get("total_completion_tokens", 0),
+                estimated_cost_usd=cost_summary.get("total_cost_usd", 0.0),
+                verification_passed=(final_state == "COMPLETED"),
+                cancelled=cancelled,
+                error=final_error,
+                versions=VersionContext(workflow_version=f"agency_{resolved_type}"),
+            )
+        )
+        eval_summary = {
+            "eval_id": eval_report.eval_id,
+            "quality_verdict": eval_report.quality_verdict,
+            "critical_failures": list(eval_report.critical_failures),
+            "latency_ms": run_latency_ms,
+        }
+        trace_events.append({"event": "automated_evaluation", **eval_summary})
+
         self._persist_run(
             run_id=run_id,
             owner_id=principal.owner_id,
@@ -774,6 +898,7 @@ class AgencyManager:
             artifacts=all_artifacts,
             final_report=final_report,
             error=final_error,
+            idempotency_key=idempotency_key,
         )
         self._db.record_audit(
             event_type="agency_run",
@@ -783,7 +908,11 @@ class AgencyManager:
             resource=resolved_type,
             details={"completed": list(completed_outputs.keys()), "failed": list(failed_tasks.keys())},
         )
-        return self.get_run(principal.owner_id, run_id)  # type: ignore[return-value]
+        out_run = self.get_run(principal.owner_id, run_id)  # type: ignore[return-value]
+        if out_run is not None:
+            out_run["cost_summary"] = cost_summary
+            out_run["evaluation_summary"] = eval_summary
+        return out_run  # type: ignore[return-value]
 
     def _persist_run(
         self,
@@ -799,6 +928,7 @@ class AgencyManager:
         artifacts: list[dict[str, Any]],
         final_report: str,
         error: str | None = None,
+        idempotency_key: str | None = None,
     ) -> None:
         now = time.time()
         with self._db.connection() as conn:
@@ -806,8 +936,8 @@ class AgencyManager:
                 """
                 INSERT INTO agency_runs (
                     run_id, owner_id, session_id, objective, agency_type, state,
-                    plan_json, trace_json, artifacts_json, final_report, error, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    plan_json, trace_json, artifacts_json, final_report, error, idempotency_key, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     state = excluded.state,
                     plan_json = excluded.plan_json,
@@ -815,6 +945,7 @@ class AgencyManager:
                     artifacts_json = excluded.artifacts_json,
                     final_report = excluded.final_report,
                     error = excluded.error,
+                    idempotency_key = COALESCE(agency_runs.idempotency_key, excluded.idempotency_key),
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -829,6 +960,7 @@ class AgencyManager:
                     json.dumps(artifacts, ensure_ascii=False, default=str),
                     final_report,
                     error,
+                    idempotency_key,
                     now,
                     now,
                 ),

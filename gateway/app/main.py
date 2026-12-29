@@ -978,9 +978,11 @@ def list_agency_specialists(_principal: Principal = Depends(require_principal("s
 @app.post("/agency/run")
 async def run_agency_workflow(
     request: AgencyRunRequest,
+    http_request: Request,
     principal: Principal = Depends(require_principal("chat")),
 ):
     await asyncio.to_thread(_check_kill_switch)
+    idem_key = request.idempotency_key or http_request.headers.get("Idempotency-Key")
     result = await asyncio.to_thread(
         agency_manager.run_agency,
         principal=principal,
@@ -988,6 +990,7 @@ async def run_agency_workflow(
         session_id=request.session_id,
         agency_type=request.agency_type,
         options=request.options,
+        idempotency_key=idem_key,
     )
     if result["state"] == "FAILED":
         return JSONResponse(status_code=422, content=result)

@@ -11,15 +11,17 @@ Provides:
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from dataclasses import dataclass, field
 import hashlib
 import threading
 import time
-from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 import httpx
 
 from app.config import settings
+from app.observability.circuit_breaker import CircuitBreakerRegistry
 
 ExecutionMode = Literal["llm_autonomous", "llm_assisted_with_tools", "deterministic_fallback"]
 
@@ -68,10 +70,12 @@ class InferenceResult:
     completion_tokens: int = 0
     error_class: str | None = None
     attempts: int = 1
+    cached: bool = False
+    cost_usd: float = 0.0
 
     def to_telemetry(self) -> dict[str, Any]:
         return {
-            "attempted": True,
+            "attempted": not self.cached,
             "succeeded": self.success,
             "source": self.source,
             "model": self.model,
@@ -82,6 +86,8 @@ class InferenceResult:
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "attempts": self.attempts,
+            "cached": self.cached,
+            "cost_usd": round(self.cost_usd, 6),
             "output_chars": len(self.content or ""),
         }
 
@@ -101,6 +107,11 @@ class ModelScheduler:
         default_model: str | None = None,
         default_timeout: float | None = None,
         test_backend: TestBackendFn | None = None,
+        circuit_breaker: CircuitBreakerRegistry | None = None,
+        cache_max_entries: int = 128,
+        cache_ttl_seconds: float = 300.0,
+        cost_per_1k_prompt_tokens: float = 0.0,
+        cost_per_1k_completion_tokens: float = 0.0,
     ) -> None:
         self.max_concurrency = max(1, max_concurrency or settings.max_inference_concurrency)
         self._ollama_base_url_override = ollama_base_url.rstrip("/") if ollama_base_url else None
@@ -108,6 +119,20 @@ class ModelScheduler:
         self._default_timeout_override = default_timeout
         # Explicitly separated test double (ONLY for deterministic unit/causal tests; never reported as "ollama")
         self._test_backend = test_backend
+        self._breaker = circuit_breaker or CircuitBreakerRegistry(
+            failure_threshold=3,
+            recovery_timeout_seconds=30.0,
+        )
+        self._cache_max_entries = max(0, int(cache_max_entries))
+        self._cache_ttl_seconds = max(0.0, float(cache_ttl_seconds))
+        self._cost_per_1k_prompt = max(0.0, float(cost_per_1k_prompt_tokens))
+        self._cost_per_1k_completion = max(0.0, float(cost_per_1k_completion_tokens))
+        self._response_cache: OrderedDict[tuple[str, bool, int, str], tuple[float, InferenceResult]] = OrderedDict()
+        self._cache_hits = 0
+        self._cache_misses = 0
+        self._agent_usage: dict[str, dict[str, Any]] = {}
+        self._run_usage: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._total_cost_usd = 0.0
         self._sem = threading.BoundedSemaphore(self.max_concurrency)
         self._lock = threading.Lock()
         self._active = 0
@@ -278,6 +303,120 @@ class ModelScheduler:
     def _record_error_class(self, error_class: str) -> None:
         self._error_classes[error_class] = self._error_classes.get(error_class, 0) + 1
 
+    def _compute_cost_usd(self, prompt_tokens: int, completion_tokens: int) -> float:
+        return round(
+            (max(0, prompt_tokens) / 1000.0) * self._cost_per_1k_prompt
+            + (max(0, completion_tokens) / 1000.0) * self._cost_per_1k_completion,
+            6,
+        )
+
+    def _record_usage(
+        self,
+        *,
+        agent_id: str,
+        run_id: str | None,
+        prompt_tokens: int,
+        completion_tokens: int,
+        cost_usd: float,
+        cached: bool = False,
+        failed: bool = False,
+    ) -> None:
+        """Record per-agent and per-run token & cost usage (caller holds self._lock)."""
+        ag = self._agent_usage.setdefault(
+            agent_id,
+            {
+                "calls": 0,
+                "cache_hits": 0,
+                "failures": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": 0.0,
+            },
+        )
+        ag["calls"] += 1
+        if cached:
+            ag["cache_hits"] += 1
+        if failed:
+            ag["failures"] += 1
+        ag["prompt_tokens"] += max(0, int(prompt_tokens))
+        ag["completion_tokens"] += max(0, int(completion_tokens))
+        ag["total_tokens"] = ag["prompt_tokens"] + ag["completion_tokens"]
+        ag["cost_usd"] = round(ag["cost_usd"] + max(0.0, float(cost_usd)), 6)
+
+        if run_id:
+            if run_id in self._run_usage:
+                self._run_usage.move_to_end(run_id)
+            ru = self._run_usage.setdefault(
+                run_id,
+                {
+                    "calls": 0,
+                    "cache_hits": 0,
+                    "failures": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "cost_usd": 0.0,
+                },
+            )
+            ru["calls"] += 1
+            if cached:
+                ru["cache_hits"] += 1
+            if failed:
+                ru["failures"] += 1
+            ru["prompt_tokens"] += max(0, int(prompt_tokens))
+            ru["completion_tokens"] += max(0, int(completion_tokens))
+            ru["total_tokens"] = ru["prompt_tokens"] + ru["completion_tokens"]
+            ru["cost_usd"] = round(ru["cost_usd"] + max(0.0, float(cost_usd)), 6)
+            while len(self._run_usage) > 200:
+                self._run_usage.popitem(last=False)
+
+    def _check_budget(
+        self,
+        *,
+        run_id: str | None,
+        max_tokens_budget: int | None,
+        max_cost_usd: float | None,
+    ) -> str | None:
+        if not run_id or (max_tokens_budget is None and max_cost_usd is None):
+            return None
+        with self._lock:
+            ru = self._run_usage.get(run_id)
+            if not ru:
+                return None
+            if max_tokens_budget is not None and ru["total_tokens"] >= max_tokens_budget:
+                return f"token_budget_exceeded:{ru['total_tokens']}>={max_tokens_budget}"
+            if max_cost_usd is not None and ru["cost_usd"] >= max_cost_usd:
+                return f"cost_budget_exceeded:{ru['cost_usd']}>={max_cost_usd}"
+        return None
+
+    def _cache_get(self, key: tuple[str, bool, int, str]) -> InferenceResult | None:
+        if self._cache_max_entries <= 0 or self._cache_ttl_seconds <= 0.0:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            entry = self._response_cache.get(key)
+            if entry is None:
+                self._cache_misses += 1
+                return None
+            ts, cached_res = entry
+            if (now - ts) > self._cache_ttl_seconds:
+                self._response_cache.pop(key, None)
+                self._cache_misses += 1
+                return None
+            self._response_cache.move_to_end(key)
+            self._cache_hits += 1
+            return cached_res
+
+    def _cache_put(self, key: tuple[str, bool, int, str], result: InferenceResult) -> None:
+        if self._cache_max_entries <= 0 or self._cache_ttl_seconds <= 0.0 or not result.success:
+            return
+        with self._lock:
+            self._response_cache[key] = (time.monotonic(), result)
+            self._response_cache.move_to_end(key)
+            while len(self._response_cache) > self._cache_max_entries:
+                self._response_cache.popitem(last=False)
+
     def acquire_slot(self, timeout: float = 10.0) -> bool:
         """Acquire a shared inference slot across all callers while updating unified scheduler telemetry."""
         with self._lock:
@@ -333,8 +472,12 @@ class ModelScheduler:
         model_override: str | None = None,
         keep_alive: str | int | None = None,
         queue_timeout: float | None = None,
+        use_cache: bool = True,
+        run_id: str | None = None,
+        max_tokens_budget: int | None = None,
+        max_cost_usd: float | None = None,
     ) -> InferenceResult:
-        """Schedule a bounded local LLM/VLM call through the centralized queue with failure classification & bounded retries."""
+        """Schedule a bounded local LLM/VLM call with circuit breaker, deterministic LRU/TTL cache, & cost/budget ledger."""
         chosen_model = (
             model_override.removeprefix("ollama/").strip()
             if model_override
@@ -356,6 +499,64 @@ class ModelScheduler:
                 error_class="cancelled",
             )
 
+        cache_eligible = use_cache and temperature == 0.0 and not images
+        cache_key = (chosen_model, bool(json_mode), int(max_tokens), prompt_hash)
+        if cache_eligible:
+            cached = self._cache_get(cache_key)
+            if cached is not None:
+                with self._lock:
+                    self._total_calls += 1
+                    self._record_usage(
+                        agent_id=agent_id,
+                        run_id=run_id,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        cost_usd=0.0,
+                        cached=True,
+                    )
+                return InferenceResult(
+                    success=True,
+                    content=cached.content,
+                    source=cached.source,
+                    model=cached.model,
+                    duration_ms=0.0,
+                    prompt_sha256=prompt_hash,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    attempts=0,
+                    cached=True,
+                    cost_usd=0.0,
+                )
+
+        budget_err = self._check_budget(
+            run_id=run_id,
+            max_tokens_budget=max_tokens_budget,
+            max_cost_usd=max_cost_usd,
+        )
+        if budget_err is not None:
+            with self._lock:
+                self._total_calls += 1
+                self._ollama_failures += 1
+                self._record_error_class("budget_exceeded")
+                self._record_usage(
+                    agent_id=agent_id,
+                    run_id=run_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    cost_usd=0.0,
+                    failed=True,
+                )
+            return InferenceResult(
+                success=False,
+                content="",
+                source="unavailable",
+                model=chosen_model,
+                duration_ms=0.0,
+                prompt_sha256=prompt_hash,
+                error=budget_err,
+                error_class="budget_exceeded",
+            )
+
         if self._test_backend is not None:
             t0 = time.monotonic()
             with self._lock:
@@ -365,12 +566,21 @@ class ModelScheduler:
                 dur = round((time.monotonic() - t0) * 1000.0, 2)
                 est_prompt = max(1, (len(system_prompt) + len(user_prompt)) // 4)
                 est_comp = max(1, len(content or "") // 4)
+                cost = self._compute_cost_usd(est_prompt, est_comp)
                 with self._lock:
                     self._test_double_successes += 1
                     self._latency_sum_ms += dur
                     self._prompt_tokens_total += est_prompt
                     self._completion_tokens_total += est_comp
-                return InferenceResult(
+                    self._total_cost_usd = round(self._total_cost_usd + cost, 6)
+                    self._record_usage(
+                        agent_id=agent_id,
+                        run_id=run_id,
+                        prompt_tokens=est_prompt,
+                        completion_tokens=est_comp,
+                        cost_usd=cost,
+                    )
+                res = InferenceResult(
                     success=True,
                     content=content,
                     source="test_double",
@@ -379,13 +589,25 @@ class ModelScheduler:
                     prompt_sha256=prompt_hash,
                     prompt_tokens=est_prompt,
                     completion_tokens=est_comp,
+                    cost_usd=cost,
                 )
+                if cache_eligible:
+                    self._cache_put(cache_key, res)
+                return res
             except Exception as exc:
                 dur = round((time.monotonic() - t0) * 1000.0, 2)
                 err_cls = "timeout" if isinstance(exc, TimeoutError) else "backend_error"
                 with self._lock:
                     self._ollama_failures += 1
                     self._record_error_class(err_cls)
+                    self._record_usage(
+                        agent_id=agent_id,
+                        run_id=run_id,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        cost_usd=0.0,
+                        failed=True,
+                    )
                 return InferenceResult(
                     success=False,
                     content="",
@@ -407,6 +629,31 @@ class ModelScheduler:
                 prompt_sha256=prompt_hash,
                 error="offline_mode",
                 error_class="unavailable",
+            )
+
+        allowed, _cb_state = self._breaker.allow_request("ollama")
+        if not allowed:
+            with self._lock:
+                self._total_calls += 1
+                self._ollama_failures += 1
+                self._record_error_class("circuit_open")
+                self._record_usage(
+                    agent_id=agent_id,
+                    run_id=run_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    cost_usd=0.0,
+                    failed=True,
+                )
+            return InferenceResult(
+                success=False,
+                content="",
+                source="unavailable",
+                model=chosen_model,
+                duration_ms=0.0,
+                prompt_sha256=prompt_hash,
+                error="ollama_circuit_open",
+                error_class="circuit_open",
             )
 
         with self._lock:
@@ -490,12 +737,22 @@ class ModelScheduler:
                         text = (body.get("message") or {}).get("content", "").strip()
                         p_tok = int(body.get("prompt_eval_count") or 0)
                         c_tok = int(body.get("eval_count") or 0)
+                        cost = self._compute_cost_usd(p_tok, c_tok)
+                        self._breaker.record_success("ollama")
                         with self._lock:
                             self._ollama_successes += 1
                             self._latency_sum_ms += dur_ms
                             self._prompt_tokens_total += max(0, p_tok)
                             self._completion_tokens_total += max(0, c_tok)
-                        return InferenceResult(
+                            self._total_cost_usd = round(self._total_cost_usd + cost, 6)
+                            self._record_usage(
+                                agent_id=agent_id,
+                                run_id=run_id,
+                                prompt_tokens=max(0, p_tok),
+                                completion_tokens=max(0, c_tok),
+                                cost_usd=cost,
+                            )
+                        res = InferenceResult(
                             success=True,
                             content=text,
                             source="ollama",
@@ -505,7 +762,11 @@ class ModelScheduler:
                             prompt_tokens=max(0, p_tok),
                             completion_tokens=max(0, c_tok),
                             attempts=attempts_used,
+                            cost_usd=cost,
                         )
+                        if cache_eligible:
+                            self._cache_put(cache_key, res)
+                        return res
                     last_err = f"ollama_http_{resp.status_code}"
                     if resp.status_code == 429:
                         last_err_class = "rate_limit"
@@ -530,9 +791,18 @@ class ModelScheduler:
                     time.sleep(min(1.0, 0.2 * attempt))
 
             dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
+            self._breaker.record_failure("ollama", error=last_err)
             with self._lock:
                 self._ollama_failures += 1
                 self._record_error_class(last_err_class)
+                self._record_usage(
+                    agent_id=agent_id,
+                    run_id=run_id,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    cost_usd=0.0,
+                    failed=True,
+                )
             return InferenceResult(
                 success=False,
                 content="",
@@ -573,7 +843,30 @@ class ModelScheduler:
                 "error_classes": dict(self._error_classes),
                 "total_prompt_tokens": self._prompt_tokens_total,
                 "total_completion_tokens": self._completion_tokens_total,
+                "total_cost_usd": round(self._total_cost_usd, 6),
+                "cache": {
+                    "hits": self._cache_hits,
+                    "misses": self._cache_misses,
+                    "entries": len(self._response_cache),
+                    "max_entries": self._cache_max_entries,
+                    "ttl_seconds": self._cache_ttl_seconds,
+                },
+                "circuit_breaker": self._breaker.state("ollama"),
                 "avg_latency_ms": avg_ms,
+            }
+
+    def cost_report(self, run_id: str | None = None) -> dict[str, Any]:
+        """Return token & cost breakdown per agent and optionally for a specific run_id."""
+        with self._lock:
+            return {
+                "total_prompt_tokens": self._prompt_tokens_total,
+                "total_completion_tokens": self._completion_tokens_total,
+                "total_tokens": self._prompt_tokens_total + self._completion_tokens_total,
+                "total_cost_usd": round(self._total_cost_usd, 6),
+                "cache_hits": self._cache_hits,
+                "cache_misses": self._cache_misses,
+                "cost_per_agent": {k: dict(v) for k, v in self._agent_usage.items()},
+                "run_usage": dict(self._run_usage.get(run_id, {})) if run_id else None,
             }
 
 

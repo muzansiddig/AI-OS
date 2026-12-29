@@ -45,6 +45,7 @@ class AgencyRunRequest(BaseModel):
     agency_type: Literal["auto", "research", "software_engineering", "data_analysis"] = "auto"
     session_id: str | None = Field(default=None, max_length=128)
     options: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str | None = Field(default=None, max_length=128)
 
 
 class LocalToolExecuteRequest(BaseModel):

@@ -25,3 +25,26 @@ for folder in (
     LOGS,
 ):
     folder.mkdir(parents=True, exist_ok=True)
+
+
+def cleanup_expired_temp_files(
+    temp_dir: Path | None = None,
+    *,
+    max_age_seconds: float = 86_400.0,
+    now: float | None = None,
+) -> int:
+    """Remove expired temporary files older than max_age_seconds inside TEMP only."""
+    target = Path(temp_dir or TEMP).resolve()
+    if not target.is_dir():
+        return 0
+    cutoff = (now if now is not None else __import__("time").time()) - max(1.0, float(max_age_seconds))
+    removed = 0
+    for item in list(target.rglob("*")):
+        if item.is_file():
+            try:
+                if item.stat().st_mtime <= cutoff:
+                    item.unlink()
+                    removed += 1
+            except OSError:
+                continue
+    return removed
