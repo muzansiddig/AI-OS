@@ -80,18 +80,23 @@ class CompositeComputerUseBackend(DesktopBackend):
         return self.windows.activate_window(window_id)
 
     def close_window(self, window_id: str) -> bool:
+        self.uia.invalidate_window(window_id)
         return self.windows.close_window(window_id)
 
     def move_window(self, window_id: str, x: int, y: int) -> WindowInfo:
+        self.uia.invalidate_window(window_id)
         return self.windows.move_window(window_id, x, y)
 
     def resize_window(self, window_id: str, width: int, height: int) -> WindowInfo:
+        self.uia.invalidate_window(window_id)
         return self.windows.resize_window(window_id, width, height)
 
     def minimize_window(self, window_id: str) -> bool:
+        self.uia.invalidate_window(window_id)
         return self.windows.minimize_window(window_id)
 
     def maximize_window(self, window_id: str) -> bool:
+        self.uia.invalidate_window(window_id)
         return self.windows.maximize_window(window_id)
 
     def capture_screen(self, region: dict[str, int] | None = None) -> ScreenCaptureResult:
@@ -115,22 +120,36 @@ class CompositeComputerUseBackend(DesktopBackend):
     def read_ui_elements(self, window_id: str) -> list[UIElementInfo]:
         return self.uia.read_ui_element_infos(window_id)
 
+    @staticmethod
+    def _point_inside_window(coords: tuple[int, int], win: WindowInfo) -> bool:
+        b = win.bounds
+        x, y = coords
+        return (
+            b["x"] <= x <= b["x"] + max(1, b["width"])
+            and b["y"] <= y <= b["y"] + max(1, b["height"])
+        )
+
     def click(self, element_id: str | None = None, coords: tuple[int, int] | None = None) -> dict[str, Any]:
         active = self.get_active_window()
         if element_id and active is not None:
             cached = self.uia.get_cached_element(active.window_id, element_id)
             if cached is not None:
-                try:
-                    return self.uia.invoke_element(
-                        active.window_id,
-                        automation_id=cached.automation_id,
-                        label=cached.label,
-                        role=cached.role,
-                    )
-                except Exception:
-                    return self.inputs.click(*cached.bounds.center)
+                return self.uia.invoke_element(
+                    active.window_id,
+                    element_id=element_id,
+                    automation_id=cached.automation_id,
+                    label=cached.label,
+                    role=cached.role,
+                )
+            raise KeyError(
+                f"Element '{element_id}' is not in fresh UIA cache for active window '{active.window_id}' "
+                "(re-run read_ui_elements after move/resize/window change)."
+            )
         if coords is not None:
-            return self.inputs.click(int(coords[0]), int(coords[1]))
+            pt = (int(coords[0]), int(coords[1]))
+            if pt[0] < -1000 or pt[1] < -1000:
+                raise ValueError(f"Refused clicking off-screen coordinates {pt}.")
+            return self.inputs.click(*pt)
         raise ValueError("Either a resolvable element_id or coords must be provided.")
 
     def move_mouse(self, coords: tuple[int, int]) -> dict[str, Any]:
@@ -161,21 +180,38 @@ class CompositeComputerUseBackend(DesktopBackend):
     def drag_drop(self, start: tuple[int, int], end: tuple[int, int], duration_s: float = 0.25) -> dict[str, Any]:
         return self.inputs.drag_drop(start, end, duration_s=duration_s)
 
+    def read_element_text(self, window_id: str, element_id: str) -> str:
+        """Read text directly from a non-sensitive UIA element without touching clipboard."""
+        cached = self.uia.get_cached_element(window_id, element_id)
+        if cached is None:
+            raise KeyError(f"Element '{element_id}' is not in fresh UIA cache for window '{window_id}'.")
+        return self.uia.read_element_text(
+            window_id,
+            element_id=element_id,
+            automation_id=cached.automation_id,
+            label=cached.label,
+            role=cached.role,
+        )
+
     def type_text(self, element_id: str, text: str) -> dict[str, Any]:
         active = self.get_active_window()
-        if active is not None:
+        if active is None:
+            raise RuntimeError("No active foreground window; refusing keyboard input.")
+        if element_id and element_id != "focused":
             cached = self.uia.get_cached_element(active.window_id, element_id)
-            if cached is not None:
-                try:
-                    return self.uia.set_element_text(
-                        active.window_id,
-                        text=text,
-                        automation_id=cached.automation_id,
-                        label=cached.label,
-                        role=cached.role,
-                    )
-                except Exception:
-                    self.inputs.click(*cached.bounds.center)
+            if cached is None:
+                raise KeyError(
+                    f"Element '{element_id}' is not in fresh UIA cache for active window '{active.window_id}' "
+                    "(re-run read_ui_elements after move/resize/window change)."
+                )
+            return self.uia.set_element_text(
+                active.window_id,
+                text=text,
+                element_id=element_id,
+                automation_id=cached.automation_id,
+                label=cached.label,
+                role=cached.role,
+            )
         return self.inputs.type_text(text)
 
     def press_key(self, keys: list[str]) -> dict[str, Any]:

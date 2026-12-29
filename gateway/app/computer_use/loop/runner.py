@@ -43,8 +43,9 @@ class ComputerUseStep:
     app_name: str = ""
     params: dict[str, Any] = field(default_factory=dict)
     expect_visual_change: bool = True
-    max_retries: int = 3
+    max_retries: int = 1  # Default: 2 total attempts per step (initial + 1 retry)
     timeout_seconds: float = 45.0
+    cost_units: float = 1.0
     explicit_confirmation: bool = False
 
     def to_dict(self) -> dict[str, Any]:
@@ -60,6 +61,7 @@ class ComputerUseStep:
             "expect_visual_change": self.expect_visual_change,
             "max_retries": self.max_retries,
             "timeout_seconds": self.timeout_seconds,
+            "cost_units": self.cost_units,
             "explicit_confirmation": self.explicit_confirmation,
         }
 
@@ -184,10 +186,16 @@ class ClosedLoopComputerUseRunner:
         cancel_event: threading.Event | None = None,
         start_from_checkpoint: bool = False,
         total_timeout_seconds: float = 300.0,
+        max_steps: int = 25,
+        max_cost_units: float = 100.0,
+        max_attempts_per_step: int = 2,
     ) -> dict[str, Any]:
-        """Execute a sequence of steps through the closed loop with checkpoint persistence and recovery."""
+        """Execute a sequence of steps through the closed loop with step/time/cost budgets and checkpoint resume."""
         tid = task_id or f"cu_{uuid.uuid4().hex[:12]}"
-        deadline = time.monotonic() + max(5.0, float(total_timeout_seconds))
+        eff_max_steps = max(1, int(max_steps))
+        eff_max_cost = max(0.5, float(max_cost_units))
+        eff_timeout = max(1.0, float(total_timeout_seconds))
+        eff_max_attempts = max(1, int(max_attempts_per_step))
         t_run_start = time.perf_counter()
 
         existing = self.checkpoints.load(owner_id, tid) if start_from_checkpoint else None
@@ -205,10 +213,16 @@ class ClosedLoopComputerUseRunner:
                 current_step_index=0,
                 completed_steps=[],
                 pending_steps=[s.to_dict() for s in steps],
+                cost_units_used=0.0,
+                max_cost_units=eff_max_cost,
+                max_steps=eff_max_steps,
+                elapsed_seconds=0.0,
+                total_timeout_seconds=eff_timeout,
             )
             start_idx = 0
             self.checkpoints.save(checkpoint)
 
+        prior_elapsed = float(checkpoint.elapsed_seconds)
         outcomes: list[ActionOutcome] = []
         expected_window_id: str | None = None
         mode, _mode_reason = self.res_manager.determine_operating_mode()
@@ -216,12 +230,37 @@ class ClosedLoopComputerUseRunner:
 
         for idx in range(start_idx, len(steps)):
             step = steps[idx]
-            if (cancel_event and cancel_event.is_set()) or time.monotonic() >= deadline:
-                checkpoint.state = "CANCELLED" if (cancel_event and cancel_event.is_set()) else "FAILED"
+            total_elapsed_now = prior_elapsed + (time.perf_counter() - t_run_start)
+            checkpoint.elapsed_seconds = total_elapsed_now
+
+            # Enforce hard bounds on steps, total time, and cost before executing next step
+            if cancel_event and cancel_event.is_set():
+                checkpoint.state = "CANCELLED"
                 checkpoint.current_step_index = idx
                 checkpoint.pending_steps = [s.to_dict() for s in steps[idx:]]
-                if checkpoint.state == "FAILED":
-                    checkpoint.error_history.append("Total execution timeout exceeded.")
+                self.checkpoints.save(checkpoint)
+                break
+            if idx >= eff_max_steps or len(checkpoint.completed_steps) >= eff_max_steps:
+                checkpoint.state = "FAILED"
+                checkpoint.current_step_index = idx
+                checkpoint.pending_steps = [s.to_dict() for s in steps[idx:]]
+                checkpoint.error_history.append(f"step_limit_exceeded: max_steps={eff_max_steps}")
+                self.checkpoints.save(checkpoint)
+                break
+            if total_elapsed_now >= eff_timeout:
+                checkpoint.state = "FAILED"
+                checkpoint.current_step_index = idx
+                checkpoint.pending_steps = [s.to_dict() for s in steps[idx:]]
+                checkpoint.error_history.append(f"time_budget_exceeded: {total_elapsed_now:.2f}s >= {eff_timeout:.2f}s")
+                self.checkpoints.save(checkpoint)
+                break
+            if checkpoint.cost_units_used + float(step.cost_units) > eff_max_cost:
+                checkpoint.state = "FAILED"
+                checkpoint.current_step_index = idx
+                checkpoint.pending_steps = [s.to_dict() for s in steps[idx:]]
+                checkpoint.error_history.append(
+                    f"cost_budget_exceeded: used={checkpoint.cost_units_used:.2f} + step={step.cost_units:.2f} > max={eff_max_cost:.2f}"
+                )
                 self.checkpoints.save(checkpoint)
                 break
 
@@ -235,8 +274,10 @@ class ClosedLoopComputerUseRunner:
                 vlm_enabled=vlm_enabled,
                 cancel_event=cancel_event,
                 checkpoint=checkpoint,
+                max_attempts=eff_max_attempts,
             )
             outcomes.append(outcome)
+            checkpoint.elapsed_seconds = prior_elapsed + (time.perf_counter() - t_run_start)
 
             if pause_state in {"WAITING_CONFIRMATION", "WAITING_HUMAN_CHALLENGE", "CANCELLED"}:
                 checkpoint.state = pause_state
@@ -259,6 +300,7 @@ class ClosedLoopComputerUseRunner:
             checkpoint.pending_steps = [s.to_dict() for s in steps[idx + 1 :]]
             self.checkpoints.save(checkpoint)
         else:
+            checkpoint.elapsed_seconds = prior_elapsed + (time.perf_counter() - t_run_start)
             checkpoint.state = "COMPLETED"
             checkpoint.pending_steps = []
             self.checkpoints.save(checkpoint)
@@ -271,6 +313,10 @@ class ClosedLoopComputerUseRunner:
             "operating_mode": mode.value,
             "completed_count": len(checkpoint.completed_steps),
             "total_steps": len(steps),
+            "cost_units_used": round(checkpoint.cost_units_used, 3),
+            "max_cost_units": eff_max_cost,
+            "max_steps": eff_max_steps,
+            "elapsed_seconds": round(checkpoint.elapsed_seconds, 3),
             "outcomes": [o.to_dict() for o in outcomes],
             "recovery_history": list(checkpoint.recovery_history),
             "error_history": list(checkpoint.error_history),
@@ -289,6 +335,7 @@ class ClosedLoopComputerUseRunner:
         vlm_enabled: bool,
         cancel_event: threading.Event | None,
         checkpoint: LoopCheckpoint,
+        max_attempts: int = 2,
     ) -> tuple[ActionOutcome, str | None, str | None]:
         t0 = time.perf_counter()
         failed_methods: set[InteractionMethod] = set()
@@ -296,8 +343,9 @@ class ClosedLoopComputerUseRunner:
         recovery_applied: str | None = None
         scroll_attempts = 0
         last_method = InteractionMethod.APP_OS_API
+        allowed_attempts = max(1, min(int(step.max_retries) + 1, int(max_attempts)))
 
-        for attempt in range(max(1, step.max_retries + 1)):
+        for attempt in range(allowed_attempts):
             if cancel_event and cancel_event.is_set():
                 return (
                     ActionOutcome(step_index, step.action, last_method, False, False, (time.perf_counter() - t0) * 1000.0, error="cancelled"),
@@ -305,7 +353,7 @@ class ClosedLoopComputerUseRunner:
                     "CANCELLED",
                 )
 
-            # Direct OS / Document steps bypass screenshot overhead for reliability & speed
+            # Direct OS / Document steps follow explicit observe -> decide -> act -> verify cycle
             if step.action in {"create_spreadsheet", "create_email_draft", "read_file", "write_workspace_file", "search_files", "system_info", "list_processes", "run_powershell"}:
                 safety = self.safety.classify(step.action, target_label=step.target, has_explicit_confirmation=step.explicit_confirmation)
                 if safety.blocked:
@@ -315,18 +363,30 @@ class ClosedLoopComputerUseRunner:
                         "WAITING_CONFIRMATION",
                     )
                 try:
+                    checkpoint.cost_units_used += float(step.cost_units)
                     details = self._exec_os_or_doc_action(step)
+                    details["cycle"] = {
+                        "observe": f"workspace_ready:{step.target or step.action}",
+                        "decide": "app_os_api",
+                        "act": step.action,
+                        "verify": bool(details.get("verified", True)),
+                        "attempts": attempt + 1,
+                    }
                     return (
                         ActionOutcome(step_index, step.action, InteractionMethod.APP_OS_API, True, True, (time.perf_counter() - t0) * 1000.0, details=details),
                         expected_window_id,
                         None,
                     )
                 except Exception as exc:
+                    if attempt + 1 < allowed_attempts:
+                        continue
                     return (
                         ActionOutcome(step_index, step.action, InteractionMethod.APP_OS_API, False, False, (time.perf_counter() - t0) * 1000.0, error=str(exc)),
                         expected_window_id,
                         None,
                     )
+
+            checkpoint.cost_units_used += float(step.cost_units)
 
             # 1-3. Perceive current screen & active window
             before_snap, before_frame = self._perceive_current_state(use_browser=use_browser)
@@ -428,7 +488,7 @@ class ClosedLoopComputerUseRunner:
                     diff=None,
                     error=f"target_not_found:{step.target}",
                     attempt=attempt,
-                    max_retries=step.max_retries,
+                    max_retries=allowed_attempts - 1,
                     target_not_found=True,
                     scroll_attempts=scroll_attempts,
                 )
@@ -476,6 +536,13 @@ class ClosedLoopComputerUseRunner:
 
             # 10. Confirm success or invoke RecoveryAgent
             if action_err is None and (diff.expected_met or not step.expect_visual_change):
+                details["cycle"] = {
+                    "observe": before_snap.snapshot_id,
+                    "decide": last_method.value,
+                    "act": step.action,
+                    "verify": diff.summary,
+                    "attempts": attempt + 1,
+                }
                 return (
                     ActionOutcome(
                         step_index=step_index,
@@ -499,7 +566,7 @@ class ClosedLoopComputerUseRunner:
                 diff=diff,
                 error=action_err,
                 attempt=attempt,
-                max_retries=step.max_retries,
+                max_retries=allowed_attempts - 1,
             )
             checkpoint.recovery_history.append({"step": step_index, **rec.to_dict()})
             if rec.strategy == "human_handoff":

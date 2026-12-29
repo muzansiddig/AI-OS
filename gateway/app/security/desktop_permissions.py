@@ -93,6 +93,29 @@ ACTION_TO_SENSITIVE_KIND: dict[str, str] = {
     "browser_upload": "download_or_upload_file",
 }
 
+# Strictly read-only public web research mode (no form fill, no clicks, no typing, no uploads/downloads)
+READ_ONLY_RESEARCH_ACTIONS: frozenset[str] = frozenset(
+    {
+        "list_windows",
+        "get_active_window",
+        "capture_screen",
+        "read_ui_elements",
+        "scroll",
+        "browser_navigate",
+        "list_apps",
+    }
+)
+
+READ_ONLY_RESEARCH_PERMISSIONS: frozenset[str] = frozenset(
+    {
+        "desktop.screen.read",
+        "desktop.screen.capture",
+        "desktop.ui.read",
+        "desktop.ui.scroll",
+        "browser.navigate",
+    }
+)
+
 
 class DesktopSessionState(str, Enum):
     PENDING_APPROVAL = "PENDING_APPROVAL"
@@ -297,9 +320,10 @@ def compute_desktop_approval_digest(
     allowed_actions: list[str],
     expires_at: float,
     plan_steps: list[dict[str, Any]],
+    session_mode: str = "strict_scoped",
 ) -> str:
     """Compute a deterministic SHA-256 digest binding desktop approval to user, run, scope, TTL, and plan."""
-    canonical = {
+    canonical: dict[str, Any] = {
         "owner_id": str(owner_id),
         "task_id": str(task_id),
         "run_id": str(run_id),
@@ -309,6 +333,8 @@ def compute_desktop_approval_digest(
         "expires_at": round(float(expires_at), 3),
         "plan_steps": plan_steps,
     }
+    if session_mode != "strict_scoped":
+        canonical["session_mode"] = str(session_mode)
     blob = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 

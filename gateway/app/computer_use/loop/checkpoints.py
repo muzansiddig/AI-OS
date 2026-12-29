@@ -71,6 +71,12 @@ class CheckpointStore:
             browser_url=data.get("browser_url"),
             error_history=list(data.get("error_history") or []),
             recovery_history=list(data.get("recovery_history") or []),
+            cost_units_used=float(data.get("cost_units_used") or 0.0),
+            max_cost_units=float(data.get("max_cost_units") or 100.0),
+            max_steps=int(data.get("max_steps") or 25),
+            elapsed_seconds=float(data.get("elapsed_seconds") or 0.0),
+            total_timeout_seconds=float(data.get("total_timeout_seconds") or 300.0),
+            context_data=dict(data.get("context_data") or {}),
             updated_at=float(data.get("updated_at") or time.time()),
         )
 

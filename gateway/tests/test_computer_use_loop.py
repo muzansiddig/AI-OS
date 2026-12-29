@@ -235,3 +235,101 @@ def test_gateway_computer_use_api_routes() -> None:
     r_chk = client.get("/computer-use/checkpoints", headers=headers)
     assert r_chk.status_code == 200
     assert isinstance(r_chk.json().get("checkpoints"), list)
+
+
+def test_phase2_budgets_two_attempts_per_step_cycle_and_resume(tmp_path: Path) -> None:
+    db = Database(db_path=tmp_path / "p2.db")
+    cap = ScreenCaptureEngine(raw_grabber=lambda _r, _m: (_render_screen("clean"), 800, 500, 800, 500, 1.0))
+    perc = ComputerPerceptionEngine(capture_engine=cap)
+    store = CheckpointStore(database=db)
+    runner = ClosedLoopComputerUseRunner(
+        perception=perc,
+        strategy=InteractionStrategyEngine(perception=perc, database=db),
+        checkpoints=store,
+        desktop_backend=MockDesktopBackend(),
+        os_adapter=WindowsOSAdapter(workspace_root=tmp_path),
+    )
+
+    steps = [
+        ComputerUseStep(step_id="p1", action="write_workspace_file", target="p2/a.txt", text="alpha"),
+        ComputerUseStep(step_id="p2", action="write_workspace_file", target="p2/b.txt", text="beta"),
+        ComputerUseStep(step_id="p3", action="write_workspace_file", target="p2/c.txt", text="gamma"),
+    ]
+
+    # 1. Step limit stops cleanly at max_steps=2 and saves resumable checkpoint
+    r_step_cap = runner.run_plan(
+        owner_id="u2",
+        objective="Enforce max_steps",
+        steps=steps,
+        task_id="t_step_cap",
+        max_steps=2,
+    )
+    assert r_step_cap["state"] == "FAILED"
+    assert r_step_cap["completed_count"] == 2
+    assert any("step_limit_exceeded" in e for e in r_step_cap["error_history"])
+    assert "cycle" in r_step_cap["outcomes"][0]["details"]
+
+    # Resume with raised max_steps=5 completes the remaining step!
+    r_resumed = runner.run_plan(
+        owner_id="u2",
+        objective="Enforce max_steps",
+        steps=steps,
+        task_id="t_step_cap",
+        start_from_checkpoint=True,
+        max_steps=5,
+    )
+    assert r_resumed["state"] == "COMPLETED"
+    assert r_resumed["completed_count"] == 3
+    assert (tmp_path / "p2" / "c.txt").read_text(encoding="utf-8") == "gamma"
+
+    # 2. Cost budget limit stops when cost exceeds max_cost_units
+    r_cost_cap = runner.run_plan(
+        owner_id="u2",
+        objective="Enforce max_cost_units",
+        steps=[
+            ComputerUseStep(step_id="c1", action="write_workspace_file", target="p2/c1.txt", text="1", cost_units=1.5),
+            ComputerUseStep(step_id="c2", action="write_workspace_file", target="p2/c2.txt", text="2", cost_units=1.5),
+        ],
+        max_cost_units=2.0,
+    )
+    assert r_cost_cap["state"] == "FAILED"
+    assert r_cost_cap["completed_count"] == 1
+    assert any("cost_budget_exceeded" in e for e in r_cost_cap["error_history"])
+
+    # 3. Default 2 attempts per step (initial + 1 retry): succeeds on 2nd attempt, fails after 2 bad attempts
+    calls = {"n": 0}
+    orig_exec = runner._exec_os_or_doc_action
+
+    def _flaky_exec(step: ComputerUseStep):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("transient_once")
+        return orig_exec(step)
+
+    runner._exec_os_or_doc_action = _flaky_exec  # type: ignore[method-assign]
+    r_retry_ok = runner.run_plan(
+        owner_id="u2",
+        objective="Retry once and succeed on 2nd attempt",
+        steps=[ComputerUseStep(step_id="rt1", action="write_workspace_file", target="p2/retry.txt", text="ok")],
+        max_attempts_per_step=2,
+    )
+    assert r_retry_ok["state"] == "COMPLETED"
+    assert calls["n"] == 2
+    assert r_retry_ok["outcomes"][0]["details"]["cycle"]["attempts"] == 2
+
+    # Always-failing step stops strictly after 2 attempts
+    fail_calls = {"n": 0}
+
+    def _always_fail(step: ComputerUseStep):
+        fail_calls["n"] += 1
+        raise RuntimeError("persistent_error")
+
+    runner._exec_os_or_doc_action = _always_fail  # type: ignore[method-assign]
+    r_retry_fail = runner.run_plan(
+        owner_id="u2",
+        objective="Stop after 2 failed attempts",
+        steps=[ComputerUseStep(step_id="rt2", action="write_workspace_file", target="p2/fail.txt", text="no", max_retries=5)],
+        max_attempts_per_step=2,
+    )
+    assert r_retry_fail["state"] == "FAILED"
+    assert fail_calls["n"] == 2

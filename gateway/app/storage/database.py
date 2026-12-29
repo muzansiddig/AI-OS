@@ -694,6 +694,16 @@ class Database:
                         "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
                         (version, time.time()),
                     )
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(desktop_sessions)").fetchall()}
+            if "session_mode" not in cols:
+                conn.execute("ALTER TABLE desktop_sessions ADD COLUMN session_mode TEXT NOT NULL DEFAULT 'strict_scoped'")
+            agency_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(agency_runs)").fetchall()}
+            if "idempotency_key" not in agency_cols:
+                conn.execute("ALTER TABLE agency_runs ADD COLUMN idempotency_key TEXT")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_agency_runs_owner_idempotency "
+                "ON agency_runs(owner_id, idempotency_key) WHERE idempotency_key IS NOT NULL"
+            )
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION};")
         finally:
             self._checkin(conn)

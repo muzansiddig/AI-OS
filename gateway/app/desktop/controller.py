@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
@@ -40,6 +40,8 @@ from app.security.desktop_permissions import (
     ACTION_TO_PERMISSION,
     ACTION_TO_SENSITIVE_KIND,
     DESKTOP_PERMISSIONS,
+    READ_ONLY_RESEARCH_ACTIONS,
+    READ_ONLY_RESEARCH_PERMISSIONS,
     SENSITIVE_EXTERNAL_ACTIONS,
     TERMINAL_DESKTOP_STATES,
     DesktopSessionState,
@@ -73,6 +75,7 @@ class DesktopSessionCreateRequest(BaseModel):
     plan_steps: list[dict[str, Any]] = Field(default_factory=list, max_length=30)
     ttl_seconds: float = Field(default=300.0, ge=5.0, le=3600.0)
     max_actions: int = Field(default=30, ge=1, le=200)
+    session_mode: Literal["strict_scoped", "read_only_research"] = "strict_scoped"
 
 
 class DesktopSessionApproveRequest(BaseModel):
@@ -268,6 +271,7 @@ class DesktopAutomationController:
             "approval_source": session.get("approval_source"),
             "approval_location": session.get("approval_location"),
             "plan_digest": session["plan_digest"],
+            "session_mode": session.get("session_mode") or "strict_scoped",
             "allowed_apps": list(session["allowed_apps"]),
             "allowed_domains": list(session["allowed_domains"]),
             "allowed_actions": list(session["allowed_actions"]),
@@ -357,11 +361,27 @@ class DesktopAutomationController:
             dom = str(raw_dom).strip().lower().rstrip(".")
             if not dom:
                 continue
+            if dom == "*" and request.session_mode == "read_only_research":
+                if "*" not in cleaned_domains:
+                    cleaned_domains.append("*")
+                continue
             # Reject localhost/private/internal domains in desktop browser allowlist
             probe_host = dom[2:] if dom.startswith("*.") else dom
             validate_url(f"https://{probe_host}/", resolver=lambda _h: ["93.184.216.34"])
             if dom not in cleaned_domains:
                 cleaned_domains.append(dom)
+
+        if request.session_mode == "read_only_research":
+            bad_apps = [a for a in cleaned_apps if a not in {"browser", "chrome", "msedge", "firefox"}]
+            if bad_apps:
+                raise ValueError(
+                    f"read_only_research mode only permits browser apps, not {bad_apps}."
+                )
+            bad_perms = [p for p in allowed_perms if p not in READ_ONLY_RESEARCH_PERMISSIONS]
+            if bad_perms:
+                raise PermissionError(
+                    f"read_only_research mode forbids interactive/write permissions: {bad_perms}."
+                )
 
         session_id = f"dsess_{uuid.uuid4().hex[:12]}"
         run_id = (request.run_id or "").strip() or f"run_{uuid.uuid4().hex[:14]}"
@@ -376,6 +396,7 @@ class DesktopAutomationController:
             allowed_actions=allowed_perms,
             expires_at=expires_at,
             plan_steps=request.plan_steps,
+            session_mode=request.session_mode,
         )
 
         with self._db.write_transaction() as conn:
@@ -386,8 +407,8 @@ class DesktopAutomationController:
                     allowed_apps_json, allowed_domains_json, allowed_actions_json,
                     plan_json, plan_digest, approval_status, allow_full_screenshot,
                     max_actions, actions_executed, state, expires_at, lease_version,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, 0, ?, ?, 1, ?, ?)
+                    created_at, updated_at, session_mode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, 0, ?, ?, 1, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -406,12 +427,14 @@ class DesktopAutomationController:
                     expires_at,
                     ts,
                     ts,
+                    request.session_mode,
                 ),
             )
             # Persist EVERY requested permission independently as 'pending' (disabled by default!)
             for perm in allowed_perms:
-                if perm.startswith("browser.") and cleaned_domains:
-                    for dom in cleaned_domains:
+                if perm.startswith("browser.") and (cleaned_domains or request.session_mode == "read_only_research"):
+                    dom_targets = cleaned_domains if cleaned_domains else ["*"]
+                    for dom in dom_targets:
                         conn.execute(
                             """
                             INSERT INTO desktop_permissions (
@@ -580,6 +603,7 @@ class DesktopAutomationController:
                     allowed_actions=json.loads(row["allowed_actions_json"] or "[]"),
                     expires_at=float(row["expires_at"]),
                     plan_steps=json.loads(row["plan_json"] or "[]"),
+                    session_mode=str(row["session_mode"] or "strict_scoped") if "session_mode" in row.keys() else "strict_scoped",
                 )
                 if not hmac.compare_digest(recomputed, str(row["plan_digest"])):
                     raise PermissionError("Cannot activate desktop session: plan_digest integrity check failed.")
@@ -967,6 +991,13 @@ class DesktopAutomationController:
                 return True
             target = scope_value.strip().lower()
             if r_type == "domain" and scope_type == "domain":
+                if r_val == "*" and session.get("session_mode") == "read_only_research":
+                    # Only match public non-internal hostnames even when wildcard public research is enabled
+                    try:
+                        validate_url(f"https://{target}/", resolver=lambda _h: ["93.184.216.34"])
+                        return True
+                    except URLSecurityError:
+                        return False
                 if _domain_matches_allowlist(target, [r_val]):
                     return True
             elif r_type == scope_type and r_val == target:
@@ -1171,10 +1202,21 @@ class DesktopAutomationController:
                 f"Window changed unexpectedly: expected '{locked_wid}', active is '{window.window_id}'."
             )
 
-        # 4. If browser window, enforce strict domain allowlist
+        # 4. If browser window, enforce strict domain allowlist (or public-only validation in read_only_research)
         if window.is_browser:
             dom = (window.domain or "").strip().lower()
-            if not dom or not _domain_matches_allowlist(dom, session["allowed_domains"]):
+            is_public_ro = session.get("session_mode") == "read_only_research"
+            dom_ok = False
+            if dom:
+                if is_public_ro and (not session["allowed_domains"] or "*" in session["allowed_domains"]):
+                    try:
+                        validate_url(f"https://{dom}/", resolver=lambda _h: ["93.184.216.34"])
+                        dom_ok = True
+                    except URLSecurityError:
+                        dom_ok = False
+                else:
+                    dom_ok = _domain_matches_allowlist(dom, session["allowed_domains"])
+            if not dom or not dom_ok:
                 self._metrics.record_desktop_permission_denied()
                 self._emit_desktop_event(
                     session=session,
@@ -1249,6 +1291,11 @@ class DesktopAutomationController:
         action = request.action.strip()
         if action not in ACTION_TO_PERMISSION:
             raise ValueError(f"Unsupported desktop action '{action}'.")
+        if session.get("session_mode") == "read_only_research" and action not in READ_ONLY_RESEARCH_ACTIONS:
+            self._metrics.record_desktop_permission_denied()
+            raise PermissionError(
+                f"Action '{action}' is forbidden in read_only_research mode (read/scroll/navigate only)."
+            )
         req_perm = ACTION_TO_PERMISSION[action]
 
         # 2. Separate human approval boundary for sensitive external actions
@@ -1575,8 +1622,12 @@ class DesktopAutomationController:
                     raise ValueError("url is required for browser_navigate.")
                 safe_url = validate_url(request.url, resolver=lambda _h: ["93.184.216.34"])
                 dom = (urlparse(safe_url).hostname or "").strip().lower()
-                if not _domain_matches_allowlist(dom, session["allowed_domains"]):
-                    raise PermissionError(f"Target browser domain '{dom}' is not in allowed_domains {session['allowed_domains']}.")
+                is_public_ro = session.get("session_mode") == "read_only_research"
+                if not (is_public_ro and (not session["allowed_domains"] or "*" in session["allowed_domains"])):
+                    if not _domain_matches_allowlist(dom, session["allowed_domains"]):
+                        raise PermissionError(
+                            f"Target browser domain '{dom}' is not in allowed_domains {session['allowed_domains']}."
+                        )
                 active_win = self._verify_window_scope(
                     session=session,
                     window=self._backend.get_active_window(),

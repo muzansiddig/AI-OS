@@ -130,20 +130,37 @@ def test_windows_window_manager_and_uia_live_notepad() -> None:
     wins = win_mgr.list_windows()
     assert len(wins) >= 1
 
-    # Launch real Notepad, move/resize, read real UIA elements on COM thread, then close cleanly
-    win = win_mgr.open_app({"app_name": "notepad"}, wait_timeout_s=8.0)
+    # Launch real Notepad, move/resize, verify stale cache invalidation, type + read back via UIA, then close cleanly
+    backend = CompositeComputerUseBackend(window_adapter=win_mgr, uia_adapter=uia)
+    win = backend.open_app({"app_name": "notepad"})
     try:
         assert win.window_id.startswith("hwnd_")
-        moved = win_mgr.move_window(win.window_id, 120, 120)
+        backend.activate_window(win.window_id)
+        initial_elements = backend.read_ui_elements(win.window_id)
+        assert len(initial_elements) >= 1
+
+        moved = backend.move_window(win.window_id, 120, 120)
         assert abs(moved.bounds["x"] - 120) <= 16
-        resized = win_mgr.resize_window(win.window_id, 640, 420)
+        resized = backend.resize_window(win.window_id, 640, 420)
         assert abs(resized.bounds["width"] - 640) <= 24
 
-        elements = uia.read_elements(win.window_id, max_elements=60, max_depth=5)
-        assert len(elements) >= 1
-        assert all(e.source == "uia" for e in elements)
+        # Stale UIA cache must be invalidated after move/resize
+        assert uia.get_cached_element(win.window_id, initial_elements[0].element_id) is None
+
+        fresh_elements = backend.read_ui_elements(win.window_id)
+        assert len(fresh_elements) >= 1
+        doc = next((e for e in fresh_elements if e.role in ("document", "edit")), None)
+        assert doc is not None
+        assert doc.bounds["x"] >= 100 and doc.bounds["width"] <= 650
+
+        sentinel = "AI-OS Phase 0 UIA Test"
+        backend.type_text(doc.element_id, sentinel)
+        readback = backend.read_element_text(win.window_id, doc.element_id)
+        assert sentinel in readback
+        # Clear buffer so Notepad closes cleanly without Save prompt
+        backend.type_text(doc.element_id, "")
     finally:
-        win_mgr.close_window(win.window_id)
+        backend.close_window(win.window_id)
         time.sleep(0.2)
 
 

@@ -22,10 +22,13 @@ import time
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
+from urllib.robotparser import RobotFileParser
+
+import httpx
 
 from app.computer_use.schemas import BoundingBox, CaptureFrame, DetectedElement
 from app.security.desktop_permissions import is_sensitive_ui_element
-from app.security.url_validator import validate_url
+from app.security.url_validator import URLSecurityError, validate_url
 from app.security.workspace_jail import WorkspaceJail
 from app.workspace import WORKSPACE
 
@@ -140,19 +143,31 @@ class PlaywrightBrowserAdapter:
         browser_kind: BrowserEngineKind = "chrome",
         headless: bool = False,
         profile_dir: Path | None = None,
+        isolated_profile_id: str | None = None,
         downloads_dir: Path | None = None,
         workspace_root: Path | None = None,
         allowed_domains: list[str] | None = None,
         allow_local_fixture: bool = False,
+        read_only_research: bool = False,
+        respect_robots_txt: bool = True,
     ) -> None:
         self._browser_kind: BrowserEngineKind = browser_kind
         self._headless = bool(headless)
         self._workspace_root = Path(workspace_root or WORKSPACE).resolve()
         self._jail = WorkspaceJail(self._workspace_root)
-        self._profile_dir = Path(profile_dir).resolve() if profile_dir else None
+        if profile_dir is not None:
+            self._profile_dir: Path | None = Path(profile_dir).resolve()
+        elif isolated_profile_id:
+            safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", isolated_profile_id.strip())[:48] or "default"
+            self._profile_dir = self._jail.resolve_path(f"browser_profiles/{safe_id}")
+        else:
+            self._profile_dir = None
         self._downloads_dir = Path(downloads_dir).resolve() if downloads_dir else (self._workspace_root / "downloads").resolve()
         self._allowed_domains = [d.strip().lower() for d in (allowed_domains or []) if d.strip()]
         self._allow_local_fixture = bool(allow_local_fixture)
+        self._read_only_research = bool(read_only_research)
+        self._respect_robots_txt = bool(respect_robots_txt)
+        self._robots_cache: dict[str, tuple[float, RobotFileParser | None]] = {}
 
         self._runner = _AsyncLoopThread()
         self._pw: Any | None = None
@@ -163,6 +178,52 @@ class PlaywrightBrowserAdapter:
         self._cdp_sessions: dict[str, Any] = {}
         self._tab_counter = 0
         self._is_started = False
+
+    @property
+    def read_only_research(self) -> bool:
+        return self._read_only_research
+
+    @property
+    def profile_dir(self) -> Path | None:
+        return self._profile_dir
+
+    def _require_interactive_mutation_allowed(self, action_name: str) -> None:
+        if self._read_only_research:
+            raise PermissionError(
+                f"Action '{action_name}' is blocked in read_only_research mode "
+                "(only navigation, scrolling, tab management, and read-only DOM/accessibility extraction are permitted)."
+            )
+
+    def _check_robots_allowed(self, url: str) -> None:
+        if not self._respect_robots_txt:
+            return
+        parsed = urlparse(url)
+        if not parsed.scheme.startswith("http") or not parsed.netloc:
+            return
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        now = time.monotonic()
+        cached = self._robots_cache.get(origin)
+        if cached is not None and (now - cached[0]) < 300.0:
+            rp = cached[1]
+            if rp is not None and not rp.can_fetch("AI-OS-SafeResearch/2.0", url):
+                raise PermissionError(f"Blocked by site robots.txt policy for '{url}'.")
+            return
+        robots_url = f"{origin}/robots.txt"
+        try:
+            self._validate_target_url(robots_url)
+            resp = httpx.get(robots_url, timeout=3.0, follow_redirects=False, headers={"User-Agent": "AI-OS-SafeResearch/2.0"})
+            if resp.status_code == 200 and resp.text:
+                rp = RobotFileParser()
+                rp.parse(resp.text[:65_536].splitlines())
+                self._robots_cache[origin] = (now, rp)
+                if not rp.can_fetch("AI-OS-SafeResearch/2.0", url):
+                    raise PermissionError(f"Blocked by site robots.txt policy for '{url}'.")
+                return
+        except PermissionError:
+            raise
+        except Exception:
+            pass
+        self._robots_cache[origin] = (now, None)
 
     @property
     def is_started(self) -> bool:
@@ -287,6 +348,7 @@ class PlaywrightBrowserAdapter:
     def new_tab(self, url: str | None = None) -> dict[str, Any]:
         if url:
             url = self._validate_target_url(url)
+            self._check_robots_allowed(url)
         return self._runner.run_coro(self._new_tab_async(url), timeout=30.0)
 
     async def _new_tab_async(self, url: str | None) -> dict[str, Any]:
@@ -298,6 +360,7 @@ class PlaywrightBrowserAdapter:
         self._active_tab_id = tid
         if url:
             await page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+            self._validate_target_url(page.url)
         return {"tab_id": tid, "url": page.url, "title": await page.title()}
 
     def list_tabs(self) -> list[dict[str, Any]]:
@@ -347,11 +410,23 @@ class PlaywrightBrowserAdapter:
 
     def navigate(self, url: str, *, tab_id: str | None = None, wait_until: str = "domcontentloaded", timeout_ms: int = 25_000) -> dict[str, Any]:
         safe = self._validate_target_url(url)
+        self._check_robots_allowed(safe)
         return self._runner.run_coro(self._navigate_async(safe, tab_id, wait_until, timeout_ms), timeout=(timeout_ms / 1000.0) + 10.0)
 
     async def _navigate_async(self, url: str, tab_id: str | None, wait_until: str, timeout_ms: int) -> dict[str, Any]:
         tid, page = self._get_active_page(tab_id)
         resp = await page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+        # Validate final URL & any redirect chain against SSRF / allowlist
+        try:
+            self._validate_target_url(page.url)
+            if resp is not None:
+                req = resp.request
+                while req is not None:
+                    self._validate_target_url(req.url)
+                    req = req.redirected_from
+        except URLSecurityError:
+            await page.goto("about:blank")
+            raise
         status = resp.status if resp is not None else None
         title = await page.title()
         body_sample = (await page.inner_text("body") if await page.locator("body").count() else "")[:8000]
@@ -362,6 +437,7 @@ class PlaywrightBrowserAdapter:
             "title": title,
             "status_code": status,
             "challenge_detected": challenge,
+            "read_only_research": self._read_only_research,
             "trusted": False,
         }
 
@@ -413,7 +489,51 @@ class PlaywrightBrowserAdapter:
             )
         return out
 
+    def read_accessibility_tree(self, *, tab_id: str | None = None, max_nodes: int = 120) -> dict[str, Any]:
+        """Extract the browser accessibility tree (ARIA roles/names) strictly as untrusted data."""
+        return self._runner.run_coro(self._read_accessibility_tree_async(tab_id, max_nodes), timeout=15.0)
+
+    async def _read_accessibility_tree_async(self, tab_id: str | None, max_nodes: int) -> dict[str, Any]:
+        tid, page = self._get_active_page(tab_id)
+        nodes: list[dict[str, Any]] = []
+        source_mode = "playwright_accessibility"
+        if hasattr(page, "accessibility") and page.accessibility is not None:
+            snap = await page.accessibility.snapshot(interesting_only=True)
+            def _flatten(node: dict[str, Any] | None, depth: int) -> None:
+                if not node or len(nodes) >= max_nodes or depth > 10:
+                    return
+                role = str(node.get("role") or "")
+                name = str(node.get("name") or "").strip()[:160]
+                if role or name:
+                    sensitive = is_sensitive_ui_element(label=name, role=role)
+                    nodes.append({
+                        "role": role,
+                        "name": "[SENSITIVE_FIELD]" if sensitive else name,
+                        "depth": depth,
+                        "is_sensitive": sensitive,
+                    })
+                for child in node.get("children") or []:
+                    if len(nodes) >= max_nodes:
+                        break
+                    _flatten(child, depth + 1)
+            _flatten(snap, 0)
+        elif self._browser_kind != "firefox":
+            source_mode = "cdp_ax_tree"
+            ax = await self._cdp_command_async("Accessibility.getFullAXTree", {"depth": 6}, tid)
+            for raw in (ax.get("nodes") or [])[:max_nodes]:
+                role = str((raw.get("role") or {}).get("value") or "")
+                name = str((raw.get("name") or {}).get("value") or "").strip()[:160]
+                if role or name:
+                    sensitive = is_sensitive_ui_element(label=name, role=role)
+                    nodes.append({
+                        "role": role,
+                        "name": "[SENSITIVE_FIELD]" if sensitive else name,
+                        "is_sensitive": sensitive,
+                    })
+        return {"tab_id": tid, "url": page.url, "source": source_mode, "nodes": nodes, "trusted": False}
+
     def click(self, *, selector: str | None = None, coords: tuple[int, int] | None = None, tab_id: str | None = None) -> dict[str, Any]:
+        self._require_interactive_mutation_allowed("click")
         return self._runner.run_coro(self._click_async(selector, coords, tab_id), timeout=15.0)
 
     async def _click_async(self, selector: str | None, coords: tuple[int, int] | None, tab_id: str | None) -> dict[str, Any]:
@@ -427,6 +547,7 @@ class PlaywrightBrowserAdapter:
         raise ValueError("Either selector or coords must be provided.")
 
     def fill(self, selector: str, text: str, *, tab_id: str | None = None) -> dict[str, Any]:
+        self._require_interactive_mutation_allowed("fill")
         if is_sensitive_ui_element(element_id=selector, label=selector):
             raise PermissionError(f"Refused filling sensitive browser field '{selector}'; human intervention required.")
         return self._runner.run_coro(self._fill_async(selector, text, tab_id), timeout=15.0)
@@ -441,6 +562,7 @@ class PlaywrightBrowserAdapter:
         return {"action": "browser_fill", "tab_id": tid, "selector": selector, "chars": len(text)}
 
     def press_key(self, key: str, *, tab_id: str | None = None) -> dict[str, Any]:
+        self._require_interactive_mutation_allowed("press_key")
         return self._runner.run_coro(self._press_key_async(key, tab_id), timeout=10.0)
 
     async def _press_key_async(self, key: str, tab_id: str | None) -> dict[str, Any]:
@@ -468,6 +590,7 @@ class PlaywrightBrowserAdapter:
         return {"action": "browser_scroll", "tab_id": tid, "dx": dx, "dy": dy}
 
     def upload_file(self, selector: str, workspace_rel_path: str, *, tab_id: str | None = None) -> dict[str, Any]:
+        self._require_interactive_mutation_allowed("upload_file")
         resolved = self._jail.resolve_path(workspace_rel_path)
         if not resolved.is_file():
             raise FileNotFoundError(f"Upload file not found in workspace: {workspace_rel_path}")
@@ -479,6 +602,7 @@ class PlaywrightBrowserAdapter:
         return {"action": "browser_upload", "tab_id": tid, "selector": selector, "file": Path(abs_path).name}
 
     def download_by_click(self, selector: str, *, tab_id: str | None = None, timeout_ms: int = 20_000) -> dict[str, Any]:
+        self._require_interactive_mutation_allowed("download_by_click")
         return self._runner.run_coro(self._download_by_click_async(selector, tab_id, timeout_ms), timeout=(timeout_ms / 1000.0) + 5.0)
 
     async def _download_by_click_async(self, selector: str, tab_id: str | None, timeout_ms: int) -> dict[str, Any]:
@@ -532,6 +656,9 @@ class PlaywrightBrowserAdapter:
             }))"""
         )
         challenge = self._detect_challenge(None, title, text[:8000])
+        from app.computer_use.safety.classifier import ActionSafetyClassifier
+
+        injection_detected = ActionSafetyClassifier.detect_untrusted_injection(text)
         return {
             "tab_id": tid,
             "url": url,
@@ -539,6 +666,8 @@ class PlaywrightBrowserAdapter:
             "text": text,
             "links": links,
             "challenge_detected": challenge,
+            "injection_detected": injection_detected,
+            "read_only_research": self._read_only_research,
             "trusted": False,
         }
 

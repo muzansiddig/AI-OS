@@ -176,7 +176,8 @@ class WindowsWindowAdapter:
             except Exception:
                 pass
         time.sleep(0.08)
-        info = self._hwnd_to_window_info(hwnd, int(win32gui.GetForegroundWindow() or hwnd), win32gui, win32process)
+        fg = int(win32gui.GetForegroundWindow() or 0)
+        info = self._hwnd_to_window_info(hwnd, fg, win32gui, win32process)
         if info is None:
             raise RuntimeError(f"Failed to read activated window '{window_id}'.")
         return info

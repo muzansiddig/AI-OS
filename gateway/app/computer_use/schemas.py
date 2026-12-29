@@ -346,6 +346,12 @@ class LoopCheckpoint:
     browser_url: str | None = None
     error_history: list[str] = field(default_factory=list)
     recovery_history: list[dict[str, Any]] = field(default_factory=list)
+    cost_units_used: float = 0.0
+    max_cost_units: float = 100.0
+    max_steps: int = 25
+    elapsed_seconds: float = 0.0
+    total_timeout_seconds: float = 300.0
+    context_data: dict[str, Any] = field(default_factory=dict)
     updated_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -362,6 +368,12 @@ class LoopCheckpoint:
             "browser_url": self.browser_url,
             "error_history": list(self.error_history),
             "recovery_history": list(self.recovery_history),
+            "cost_units_used": round(float(self.cost_units_used), 3),
+            "max_cost_units": round(float(self.max_cost_units), 3),
+            "max_steps": int(self.max_steps),
+            "elapsed_seconds": round(float(self.elapsed_seconds), 3),
+            "total_timeout_seconds": round(float(self.total_timeout_seconds), 3),
+            "context_data": dict(self.context_data),
             "updated_at": round(self.updated_at, 3),
         }
 

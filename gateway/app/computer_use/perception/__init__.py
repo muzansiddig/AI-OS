@@ -7,11 +7,13 @@ from app.computer_use.perception.engine import ComputerPerceptionEngine
 from app.computer_use.perception.grounding import VisualGrounder
 from app.computer_use.perception.ocr import OCREngine
 from app.computer_use.perception.vision import VisionAnalyzer
+from app.computer_use.perception.vision_fallback import VisionAccessibilityFallback
 
 __all__ = [
     "ComputerPerceptionEngine",
     "OCREngine",
     "ScreenCaptureEngine",
+    "VisionAccessibilityFallback",
     "VisionAnalyzer",
     "VisualGrounder",
 ]
