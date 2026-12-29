@@ -31,6 +31,7 @@ workspace/temp/
 workspace/downloads/
 workspace/uploads/
 workspace/outputs/
+workspace/browser_profiles/
 examples/taskflow_reference/data/
 
 # Local scratch notes
