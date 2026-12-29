@@ -125,13 +125,15 @@ def test_allowlisted_command_runner_blocks_python_c_shells_and_scrubs_secrets(tm
             validate_allowlisted_test_command(bad_cmd, tmp_path)
 
     # Real subprocess execution of an allowlisted module works and scrubs secret env vars
-    sample_py = tmp_path / "sample_ok.py"
+    ws = tmp_path / "allowlist_ws"
+    ws.mkdir()
+    sample_py = ws / "sample_ok.py"
     sample_py.write_text("x = 1 + 1\n", encoding="utf-8")
     with patch.dict("os.environ", {"OPENAI_API_KEY": "sk-secret", "AI_OS_API_KEY": "top-secret"}):
-        env = scrubbed_environment(tmp_path)
+        env = scrubbed_environment(ws)
         assert "OPENAI_API_KEY" not in env
         assert "AI_OS_API_KEY" not in env
-        res = run_allowlisted_subprocess(["python", "-m", "py_compile", "sample_ok.py"], cwd=tmp_path, timeout=15.0)
+        res = run_allowlisted_subprocess(["python", "-m", "py_compile", "sample_ok.py"], cwd=ws, timeout=15.0)
         assert res.passed is True
 
 

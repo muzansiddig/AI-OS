@@ -248,11 +248,13 @@ def test_execution_event_bus_owner_isolation_and_sse_formatting():
 
 
 def test_windows_job_object_resource_capped_subprocess(tmp_path: Path):
-    sample = tmp_path / "ok_mod.py"
+    ws = tmp_path / "capped_ws"
+    ws.mkdir()
+    sample = ws / "ok_mod.py"
     sample.write_text("X = 42\n", encoding="utf-8")
     res = run_allowlisted_subprocess(
         ["python", "-m", "py_compile", "ok_mod.py"],
-        cwd=tmp_path,
+        cwd=ws,
         timeout=15.0,
         max_memory_mb=512,
     )
