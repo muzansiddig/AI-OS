@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import logging
 import re
+
+_logger = logging.getLogger("browser_use.web_research")
 import time
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -405,8 +408,8 @@ class SafeWebResearchEngine:
                 rp.parse(resp.text[:65_536].splitlines())
                 self._robots_cache[origin] = (now, rp)
                 return rp.can_fetch(USER_AGENT, url)
-        except Exception:
-            pass
+        except Exception as exc:
+            _logger.debug("robots.txt fetch/parse failed for %s: %s", robots_url, exc)
         self._robots_cache[origin] = (now, None)
         return True
 

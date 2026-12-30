@@ -23,6 +23,8 @@ import os
 import shutil
 import tempfile
 import threading
+
+from app.core.logger import logger
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -607,8 +609,8 @@ class SelfImprovementEngine:
     async def _rollback_git_repository(self, repository: Path, created_files: list[str]) -> None:
         try:
             await self._execute_git_command(["git", "checkout", "--", "."], repository, 30.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"Rollback git checkout failed: {exc}")
         for rel in created_files:
             if is_protected_relative_path(rel):
                 # Do not blindly delete existing .git metadata, only remove newly created rogue files
@@ -751,8 +753,8 @@ Inspect the repository, form a concise plan, and implement the smallest correct 
                     "errors": report.errors[:5],
                 },
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to record self-improvement audit entry: {exc}")
 
 
 self_improvement_engine = SelfImprovementEngine()
