@@ -86,6 +86,8 @@ from app.services.client import client
 from app.services.dispatcher import dispatcher
 from app.services.registry import service_registry
 from app.services.self_improvement import self_improvement_engine
+from app.routers.evaluations import router as evaluations_router
+from app.routers.skills import router as skills_router
 from app.skills.registry import SkillValidationError, skill_registry
 from app.skills.evolution import skill_evolution
 from app.storage.database import db
@@ -588,88 +590,8 @@ def list_tools(_principal: Principal = Depends(require_principal("services"))):
     return {"tools": tool_registry.list_tools()}
 
 
-@app.get("/skills")
-def list_skills(
-    active_only: bool = False,
-    _principal: Principal = Depends(require_principal("services")),
-):
-    return {
-        "skills": skill_registry.list_skills(active_only=active_only),
-        "load_errors": skill_registry.load_errors(),
-    }
-
-
-@app.get("/skills/{skill_name}")
-def get_skill(
-    skill_name: str,
-    _principal: Principal = Depends(require_principal("services")),
-):
-    sk = skill_registry.get_skill(skill_name)
-    if sk is None:
-        raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found.")
-    return sk.to_detail_dict()
-
-
-@app.post("/skills/{skill_name}/activate")
-def activate_skill(
-    skill_name: str,
-    active: bool = True,
-    test_passed: bool = False,
-    principal: Principal = Depends(require_principal("approvals")),
-):
-    try:
-        sk = skill_registry.set_skill_activation(skill_name, active=active, test_passed=test_passed)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except SkillValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    db.record_audit(
-        "skill_activation_updated",
-        "active" if sk.active else "inactive",
-        owner_id=principal.owner_id,
-        request_id=request_id_var.get(),
-        resource=f"skill:{skill_name}",
-        details={"origin": sk.origin, "test_passed": test_passed},
-    )
-    return sk.to_summary_dict()
-
-
-@app.post("/skills/reload")
-def reload_skills(principal: Principal = Depends(require_principal("approvals"))):
-    summary = skill_registry.reload()
-    db.record_audit(
-        "skills_reloaded",
-        "reloaded",
-        owner_id=principal.owner_id,
-        request_id=request_id_var.get(),
-        resource="skills",
-        details=summary,
-    )
-    return summary
-
-
-@app.get("/skills/{skill_name}/versions")
-def list_skill_versions(
-    skill_name: str,
-    _principal: Principal = Depends(require_principal("services")),
-):
-    return {"skill_name": skill_name, "versions": skill_evolution.list_versions(skill_name)}
-
-
-@app.post("/skills/{skill_name}/rollback")
-def rollback_skill_version(
-    skill_name: str,
-    target_version: str,
-    principal: Principal = Depends(require_principal("approvals")),
-):
-    try:
-        return skill_evolution.rollback_version(
-            skill_name=skill_name,
-            target_version=target_version,
-            principal_id=principal.owner_id,
-        )
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+for _r in (*skills_router.routes, *evaluations_router.routes):
+    app.router.routes.append(_r)
 
 
 @app.get("/metrics")
@@ -1290,40 +1212,6 @@ def get_workflow_timeline(
     if tl is None:
         raise HTTPException(status_code=404, detail=f"Workflow task '{task_id}' not found.")
     return tl
-
-
-@app.get("/evaluations")
-def list_evaluations(
-    task_id: str | None = None,
-    run_id: str | None = None,
-    trace_id: str | None = None,
-    limit: int = 50,
-    principal: Principal = Depends(require_principal("tasks")),
-):
-    """Return owner-scoped AI & Agent quality evaluation records linked to task_id/run_id/trace_id."""
-    return {
-        "evaluations": db.list_evaluations(
-            principal.owner_id,
-            task_id=task_id,
-            run_id=run_id,
-            trace_id=trace_id,
-            limit=limit,
-        )
-    }
-
-
-@app.get("/executions")
-def list_executions(
-    limit: int = 50,
-    run_id: str | None = None,
-    trace_id: str | None = None,
-    principal: Principal = Depends(require_principal("tasks")),
-):
-    return {
-        "executions": db.list_agent_executions(
-            principal.owner_id, limit=limit, run_id=run_id, trace_id=trace_id
-        )
-    }
 
 
 # --- Protected Session, User, Project, Preference & Semantic Memory ---

@@ -81,7 +81,7 @@ AI-OS follows an **independent-oracle QA methodology** (not just HTTP `200` or b
 | **Performance (Load / Stress / Spike)** | 200-op parallel `Auth + IntentEngine` burst (`p95 < 25ms`, `p99 < 60ms`), 40 concurrent SQLite WAL read/write ops (0 lock failures), Desktop E-Stop latency across 10 sessions (`max < 100ms`) | `test_qa_independent_verification.py`, `test_desktop_visual_control.py` | **PASS** *(external k6/Locust/Lighthouse cloud load tests not run locally)* |
 | **UI/UX & Accessibility (A11y)** | Zero console errors, zero `alert()` popups, ARIA `tablist`/`tab`/`aria-selected`/`aria-label`, symmetric `4x2` tab grid, privacy shield on desktop screenshots, permanent `توقف كل التحكم` E-Stop button | Live Chromium QA + `test_ui_and_cloud_llm_reliability.py` | **PASS** |
 | **Responsive & Compatibility** | Desktop (`1280x800`) and Mobile (`390x844`) layout verified in Chromium with zero horizontal overflow and natural mobile scrolling | Live Chromium QA | **PASS (Chromium)** *(Firefox/Edge require multi-browser Playwright CI)* |
-| **Full Regression Suite** | End-to-end re-execution across Gateway (with real Docker sandbox), TaskFlow reference project, OpenHands, JS syntax, Python bytecode, and architectural checks | Local Windows + Docker Desktop WSL2 & GitHub Actions CI (`ubuntu` & `windows`, Python `3.11` & `3.12`) | **185/185 Gateway + 8/8 TaskFlow reference + 3/3 OpenHands + 4/4 `verify_system.py` PASSED (`0` errors)** |
+| **Full Regression Suite** | End-to-end re-execution across Gateway (with real Docker sandbox), TaskFlow reference project, OpenHands, JS syntax, Python bytecode, and architectural checks | Local Windows + Docker Desktop WSL2 & GitHub Actions CI (`ubuntu` & `windows`, Python `3.11` & `3.12`) | **225/225 Gateway (+ 4 subtests) + 3/3 OpenHands + 4/4 `verify_system.py` PASSED (`0` errors)** |
 
 ---
 
@@ -217,12 +217,12 @@ uv run --project gateway --frozen --extra dev --extra computer-use --no-sync pyt
 - [Benchmark & Hardware Compatibility Report](docs/COMPUTER_USE_BENCHMARK.md) ([raw JSON](docs/computer_use_benchmark_results.json))
 - [Final Real-World Acceptance Report (Tests A–E)](docs/COMPUTER_USE_ACCEPTANCE_REPORT.md) ([raw JSON](docs/computer_use_acceptance_results.json))
 - [Installation, Configuration, Troubleshooting & Developer Guide](docs/COMPUTER_USE_GUIDE.md)
-- [Live Local Model Software Benchmark](docs/BENCHMARK.md)
+- [Live Local Model Software Benchmark](docs/BENCHMARK.md) — `0/30` passed with `qwen2.5:1.5b` (16 GB RAM / ~1.34 GB free RAM; honest failure analysis recorded)
 
 ---
 
 ## Author & License
 
 **Author:** Muzan Ali— https://github.com/muzansiddig/AI-OS  
-**License:** Add your chosen license (e.g. MIT) before publishing.  
+**License:** [MIT License](LICENSE)  
 **Disclaimer:** Do not enable unrestricted host execution or expose local services to the public internet without verified OS container isolation and deployment security review.
