@@ -334,20 +334,36 @@ class AgencyManager:
             inf = self._scheduler.generate(
                 agent_id="agency_manager",
                 system_prompt=(
-                    "You are the AI-OS Agency Manager. Decompose the objective into a valid DAG of tasks "
+                    "You are the AI-OS Agency Manager. Decompose the objective into a small, valid DAG of tasks "
                     f"using ONLY these specialist agent_ids: {sorted(valid_ids)}.\n"
-                    'Return ONLY JSON: {"agency_type": "...", "rationale": "...", '
-                    '"tasks": [{"task_id": "t1", "objective": "...", "agent_id": "...", '
-                    '"dependencies": [], "review_agent_id": null, "fallback_agent_id": null}]}'
+                    "For small backend/API services with no UI requested, prefer a lean 2-3 task DAG "
+                    "(e.g. backend_developer_agent -> qa_engineer_agent).\n"
+                    'Return ONLY valid JSON: {"agency_type": "software_engineering", "rationale": "...", '
+                    '"tasks": [{"task_id": "t_backend", "objective": "...", "agent_id": "backend_developer_agent", '
+                    '"dependencies": [], "review_agent_id": "qa_engineer_agent", "fallback_agent_id": null}]}'
                 ),
                 user_prompt=f"Objective: {objective}\nPreferred agency_type: {agency_type}{err_hint}",
                 max_tokens=900,
+                temperature=0.0,
+                timeout=60.0,
+                max_retries=1,
                 json_mode=True,
                 allow_network=True,
             )
             if not inf.success:
-                plan_events.append({"event": "manager_plan_llm_failed", "revision": rev, "llm_inference": inf.to_telemetry()})
-                return None, plan_events
+                plan_events.append(
+                    {
+                        "event": "manager_plan_llm_failed",
+                        "revision": rev,
+                        "error": inf.error,
+                        "error_class": inf.error_class,
+                        "llm_inference": inf.to_telemetry(),
+                    }
+                )
+                if inf.error_class in {"cancelled", "circuit_open", "budget_exceeded"}:
+                    return None, plan_events
+                prior_errors = [f"Previous call failed ({inf.error}); output compact valid JSON only."]
+                continue
 
             parsed_plan, validation_errors = parse_and_validate_manager_plan(inf.content, valid_ids)
             if parsed_plan is None:
@@ -357,6 +373,7 @@ class AgencyManager:
                         "event": "manager_plan_rejected",
                         "revision": rev,
                         "errors": validation_errors,
+                        "raw_output_preview": (inf.content or "")[:500],
                         "llm_inference": inf.to_telemetry(),
                     }
                 )

@@ -267,6 +267,7 @@ class SpecialistRuntime:
 
             # CAUSAL LINK 1: Execute tools dynamically selected by the model (strictly filtered by policy/allowlist)
             llm_selected_tool_count = 0
+            llm_written_files: list[str] = []
             if parsed_decision is not None and parsed_decision.selected_tools:
                 for selection in parsed_decision.selected_tools:
                     # Scope relative workspace paths safely inside ctx.workspace_subdir if needed
@@ -275,11 +276,12 @@ class SpecialistRuntime:
                         raw_p = str(args["path"]).lstrip("/")
                         if not raw_p.startswith(ctx.workspace_subdir) and ".." not in raw_p:
                             args["path"] = f"{ctx.workspace_subdir}/{raw_p}"
-                    invoke_tool(selection.tool, args)
+                    out = invoke_tool(selection.tool, args)
                     llm_selected_tool_count += 1
+                    if selection.tool == "workspace_write_file" and out.success and "path" in args:
+                        llm_written_files.append(str(args["path"]))
 
             # CAUSAL LINK 1b: Persist LLM-generated project files inside ctx.workspace_subdir (enables arbitrary non-TaskFlow projects!)
-            llm_written_files: list[str] = []
             if (
                 parsed_decision is not None
                 and parsed_decision.generated_files
@@ -292,7 +294,7 @@ class SpecialistRuntime:
                         "workspace_write_file",
                         {"path": scoped_p, "content": gf.content, "media_type": gf.media_type},
                     )
-                    if out.success:
+                    if out.success and scoped_p not in llm_written_files:
                         llm_written_files.append(scoped_p)
                 if llm_written_files:
                     ctx.inputs["llm_generated_files"] = list(llm_written_files)
@@ -374,32 +376,60 @@ class SpecialistRuntime:
             else ""
         )
         schema_hint = (
-            'Respond ONLY with JSON matching: '
+            'Respond ONLY with valid JSON matching: '
             '{"reasoning": "...", "decision": "...", "selected_tools": [{"tool": "<allowed_tool>", "arguments": {}}], '
-            '"generated_files": [{"path": "app/main.py", "content": "...", "media_type": "text/x-python"}], '
+            '"generated_files": [{"path": "app.py", "content": "<complete runnable code>", "media_type": "text/x-python"}], '
             '"architecture_choices": {}, "review_verdict": null, "next_recommendations": []}'
         )
+        sys_prompt = (
+            f"Role: {profile.role}. {profile.instructions}\n"
+            f"Allowed tools: {sorted(profile.allowed_tools)}.\n"
+            "If writing code for an API/service, put complete runnable code (no placeholders) in generated_files "
+            "using the exact filename requested in the objective.\n"
+            f"{schema_hint}"
+        )
+        usr_prompt = (
+            f"Context ID: {ctx.context_id}\n"
+            f"Run objective: {ctx.inputs.get('run_objective') or ctx.objective}\n"
+            f"Task ({ctx.task_id}): {ctx.objective}\n"
+            f"Workspace subdir: {ctx.workspace_subdir}\n"
+            f"Upstream artifacts: {[a.get('name') for a in ctx.upstream_artifacts[:10]]}"
+            f"{feedback_str}"
+        )
+        eff_max_tokens = min(max(profile.token_budget, 1536), 2048)
+        eff_timeout = min(max(profile.timeout_seconds, 60.0), 90.0)
         inf = self.scheduler.generate(
             agent_id=profile.agent_id,
-            system_prompt=(
-                f"Role: {profile.role}. {profile.instructions}\n"
-                f"Allowed tools: {sorted(profile.allowed_tools)}.\n{schema_hint}"
-            ),
-            user_prompt=(
-                f"Context ID: {ctx.context_id}\n"
-                f"Run objective: {ctx.inputs.get('run_objective') or ctx.objective}\n"
-                f"Task ({ctx.task_id}): {ctx.objective}\n"
-                f"Workspace subdir: {ctx.workspace_subdir}\n"
-                f"Upstream artifacts: {[a.get('name') for a in ctx.upstream_artifacts[:10]]}"
-                f"{feedback_str}"
-            ),
-            max_tokens=min(profile.token_budget, 1024),
-            timeout=min(profile.timeout_seconds, 45.0),
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+            max_tokens=eff_max_tokens,
+            temperature=0.0,
+            timeout=eff_timeout,
+            max_retries=1,
             json_mode=True,
             cancel_event=ctx.cancel_event,
             allow_network=True,
         )
         parsed = parse_agent_decision(inf.content) if inf.success else None
+        if inf.success and parsed is None and not (ctx.cancel_event and ctx.cancel_event.is_set()):
+            inf = self.scheduler.generate(
+                agent_id=profile.agent_id,
+                system_prompt=sys_prompt,
+                user_prompt=(
+                    f"{usr_prompt}\n"
+                    "CRITICAL: Your previous response was NOT valid JSON matching the schema. "
+                    "Output ONLY one valid JSON object with no markdown or extra text."
+                ),
+                max_tokens=eff_max_tokens,
+                temperature=0.0,
+                timeout=eff_timeout,
+                max_retries=0,
+                json_mode=True,
+                cancel_event=ctx.cancel_event,
+                allow_network=True,
+                use_cache=False,
+            )
+            parsed = parse_agent_decision(inf.content) if inf.success else None
         return (inf.content if inf.success else ""), inf.to_telemetry(), parsed
 
     def _unsupported_without_llm(self, profile: AgentProfile, ctx: AgentExecutionContext) -> AgentResult:
@@ -1468,6 +1498,33 @@ async function loginUser(username, password) {{
                     "test_output": run_out.output.get("output", "")[-1500:],
                 },
             )
+
+        run_objective = str(ctx.inputs.get("run_objective") or ctx.objective)
+        if not template_covers(run_objective):
+            ws_dir = self.tools.workspace_root / ctx.workspace_subdir
+            custom_py = sorted(p.relative_to(ws_dir).as_posix() for p in ws_dir.rglob("*.py")) if ws_dir.is_dir() else []
+            if custom_py:
+                run_out = call(
+                    "sandbox_run_tests",
+                    {
+                        "cwd": ctx.workspace_subdir,
+                        "command": ["python", "-m", "py_compile", *custom_py[:8]],
+                        "timeout_seconds": 30.0,
+                    },
+                )
+                passed = bool(run_out.success and run_out.output.get("passed"))
+                defects = [] if passed else [f"Python syntax check failed: {run_out.output.get('output') or run_out.error}"]
+                return AgentResult(
+                    agent_id=profile.agent_id,
+                    task_id=ctx.task_id,
+                    context_id=ctx.context_id,
+                    success=True,
+                    approved=passed,
+                    defects=defects,
+                    summary="Custom Python py_compile PASSED." if passed else f"QA REJECTED implementation: {defects[0]}",
+                    data={"test_passed": passed, "test_tool_outcome": run_out.to_dict()},
+                )
+            return self._unsupported_without_llm(profile, ctx)
 
         # Fallback: Write comprehensive real pytest suite for deterministic TaskFlow application
         test_code = '''"""Automated QA test suite for generated TaskFlow application."""

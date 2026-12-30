@@ -23,7 +23,7 @@ from app.artifacts.manager import ArtifactManager  # noqa: E402
 from app.memory.semantic_memory import SemanticMemoryStore  # noqa: E402
 from app.orchestration.model_scheduler import ModelScheduler  # noqa: E402
 from app.security.auth import DEFAULT_SCOPES, Principal  # noqa: E402
-from app.security.sandbox_runner import DockerSandboxRunner  # noqa: E402
+from app.security.sandbox_runner import DockerSandboxRunner, SandboxExecutionSpec  # noqa: E402
 from app.storage.database import Database  # noqa: E402
 
 MODEL_NAME = "qwen2.5:1.5b"
@@ -45,6 +45,15 @@ def run_benchmark(
 ) -> dict[str, Any]:
     bench_dir = (work_root or (ROOT / "workspace" / "temp" / "ollama_benchmark")).resolve()
     bench_dir.mkdir(parents=True, exist_ok=True)
+    preflight_sched = ModelScheduler(max_concurrency=1, default_model=model, default_timeout=45.0)
+    preflight = preflight_sched.preflight_check(model=model, run_inference_probe=True, timeout=20.0)
+    if not preflight.ready_for_llm:
+        raise RuntimeError(
+            f"Ollama preflight failed before benchmark start: {preflight.error} "
+            f"(reachable={preflight.ollama_reachable}, installed={preflight.model_installed}, "
+            f"healthy={preflight.inference_healthy}). Start Ollama (`ollama serve`) and ensure `{model}` is pulled."
+        )
+
     sandbox = DockerSandboxRunner()
     principal = Principal("bench_user", DEFAULT_SCOPES, "fp_bench")
 
@@ -95,9 +104,11 @@ def run_benchmark(
                     test_file = target_dir / "test_hidden_acceptance.py"
                     test_file.write_text(spec.acceptance_test_code, encoding="utf-8")
                     sb_res = sandbox.run(
-                        command=["python", "-m", "pytest", "-q", "test_hidden_acceptance.py"],
-                        workspace_dir=target_dir,
-                        timeout_seconds=30.0,
+                        SandboxExecutionSpec(
+                            command=["python", "-m", "pytest", "-q", "test_hidden_acceptance.py"],
+                            workspace_dir=target_dir,
+                            timeout=30.0,
+                        )
                     )
                     tests_passed = sb_res.returncode == 0
                     if not tests_passed:
