@@ -63,7 +63,7 @@ class GatewaySettings:
             self.llm_base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
         else:
             self.llm_base_url = "https://api.openai.com/v1"
-        default_cloud_model = "gemini-2.5-flash" if "generativelanguage.googleapis.com" in self.llm_base_url else "gpt-4o-mini"
+        default_cloud_model = "gemini-3.5-flash-lite" if "generativelanguage.googleapis.com" in self.llm_base_url else "gpt-4o-mini"
         self.llm_model: str = (os.getenv("AI_OS_LLM_MODEL") or default_cloud_model).strip()
 
         base_model = os.getenv("OLLAMA_MODEL", os.getenv("DEFAULT_MODEL", "qwen3:8b")).strip()

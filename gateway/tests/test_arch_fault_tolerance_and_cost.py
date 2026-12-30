@@ -121,3 +121,50 @@ def test_model_scheduler_cost_per_agent_per_run_and_budget_enforcement() -> None
     assert rc.success is False
     assert rc.error_class == "budget_exceeded"
     assert backend_calls == 2
+
+
+def test_model_scheduler_cloud_mode_uses_openai_compatible_endpoint(monkeypatch) -> None:
+    from unittest.mock import MagicMock
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "llm_api_key", "test-key-not-real")
+    monkeypatch.setattr(settings, "llm_base_url", "https://example.invalid/v1beta/openai")
+    monkeypatch.setattr(settings, "llm_model", "gemini-3.5-flash-lite")
+
+    captured: dict[str, object] = {}
+
+    def _fake_post(url: str, *, headers: dict, json: dict, timeout: float):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {
+            "choices": [{"message": {"content": '{"ok": true}'}}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 5},
+        }
+        return resp
+
+    monkeypatch.setattr("app.orchestration.model_scheduler.httpx.post", _fake_post)
+
+    sched = ModelScheduler(max_concurrency=1, use_cloud=True)
+    pf = sched.preflight_check(run_inference_probe=False)
+    assert pf.ready_for_llm is True
+    assert pf.source == "cloud_openai_compatible"
+    assert pf.model_requested == "gemini-3.5-flash-lite"
+
+    res = sched.generate(
+        agent_id="backend_developer_agent",
+        system_prompt="sys",
+        user_prompt="usr",
+        max_tokens=2048,
+        temperature=0.0,
+        json_mode=True,
+        allow_network=True,
+    )
+    assert res.success is True
+    assert res.source == "cloud_openai_compatible"
+    assert res.model == "gemini-3.5-flash-lite"
+    assert res.content == '{"ok": true}'
+    assert captured["url"] == "https://example.invalid/v1beta/openai/chat/completions"
+    assert captured["json"]["max_tokens"] == 2048  # type: ignore[index]

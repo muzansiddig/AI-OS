@@ -37,7 +37,7 @@ def test_cloud_llm_openai_compatible_and_gemini_auto_detection(monkeypatch: pyte
     try:
         assert settings.llm_api_key == "AIzaFakeGeminiTestKey1234567890"
         assert "generativelanguage.googleapis.com" in settings.llm_base_url
-        assert settings.llm_model == "gemini-2.5-flash"
+        assert settings.llm_model == "gemini-3.5-flash-lite"
 
         captured: dict[str, Any] = {}
 
@@ -46,7 +46,7 @@ def test_cloud_llm_openai_compatible_and_gemini_auto_detection(monkeypatch: pyte
 
             def json(self):
                 return {
-                    "model": "gemini-2.5-flash",
+                    "model": "gemini-3.5-flash-lite",
                     "choices": [{"message": {"content": "Hello from cloud LLM!"}}],
                     "usage": {"prompt_tokens": 14, "completion_tokens": 6},
                 }

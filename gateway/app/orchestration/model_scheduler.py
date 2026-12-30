@@ -112,11 +112,13 @@ class ModelScheduler:
         cache_ttl_seconds: float = 300.0,
         cost_per_1k_prompt_tokens: float = 0.0,
         cost_per_1k_completion_tokens: float = 0.0,
+        use_cloud: bool | None = None,
     ) -> None:
         self.max_concurrency = max(1, max_concurrency or settings.max_inference_concurrency)
         self._ollama_base_url_override = ollama_base_url.rstrip("/") if ollama_base_url else None
         self._default_model_override = default_model.removeprefix("ollama/") if default_model else None
         self._default_timeout_override = default_timeout
+        self._use_cloud_override = use_cloud
         # Explicitly separated test double (ONLY for deterministic unit/causal tests; never reported as "ollama")
         self._test_backend = test_backend
         self._breaker = circuit_breaker or CircuitBreakerRegistry(
@@ -166,6 +168,15 @@ class ModelScheduler:
     def default_timeout(self) -> float:
         return self._default_timeout_override or settings.ollama_timeout
 
+    def _is_cloud_active(self) -> bool:
+        if self._test_backend is not None or self._ollama_base_url_override:
+            return False
+        if self._use_cloud_override is False:
+            return False
+        if self._use_cloud_override is True:
+            return bool(settings.llm_api_key)
+        return bool(settings.llm_api_key) and not self._default_model_override
+
     def preflight_check(
         self,
         *,
@@ -173,7 +184,40 @@ class ModelScheduler:
         run_inference_probe: bool = True,
         timeout: float = 5.0,
     ) -> OllamaPreflightResult:
-        """Verify Ollama reachability, requested model existence, and real inference health."""
+        """Verify Ollama or configured cloud LLM reachability, model presence, and inference health."""
+        if self._is_cloud_active():
+            cloud_model = (model or self._default_model_override or settings.llm_model).removeprefix("ollama/")
+            if not run_inference_probe:
+                return OllamaPreflightResult(
+                    ollama_reachable=True,
+                    model_requested=cloud_model,
+                    model_installed=True,
+                    inference_healthy=True,
+                    available_models=[cloud_model],
+                    probe_duration_ms=0.1,
+                    error=None,
+                    source="cloud_openai_compatible",
+                )
+            probe = self.generate(
+                agent_id="preflight_probe",
+                system_prompt="Reply concisely.",
+                user_prompt="Reply with exactly: OK",
+                max_tokens=16,
+                temperature=0.0,
+                timeout=max(timeout, 15.0),
+                allow_network=True,
+            )
+            return OllamaPreflightResult(
+                ollama_reachable=True,
+                model_requested=cloud_model,
+                model_installed=True,
+                inference_healthy=probe.success and bool(probe.content.strip()),
+                available_models=[cloud_model],
+                probe_duration_ms=probe.duration_ms,
+                error=probe.error,
+                source="cloud_openai_compatible",
+            )
+
         target_model = (model or self.default_model).removeprefix("ollama/")
 
         if self._test_backend is not None:
@@ -631,7 +675,11 @@ class ModelScheduler:
                 error_class="unavailable",
             )
 
-        allowed, _cb_state = self._breaker.allow_request("ollama")
+        cloud_mode = self._is_cloud_active() and not images
+        breaker_key = "cloud_llm" if cloud_mode else "ollama"
+        eff_model = (model_override or settings.llm_model).removeprefix("ollama/") if cloud_mode else chosen_model
+
+        allowed, _cb_state = self._breaker.allow_request(breaker_key)
         if not allowed:
             with self._lock:
                 self._total_calls += 1
@@ -649,10 +697,10 @@ class ModelScheduler:
                 success=False,
                 content="",
                 source="unavailable",
-                model=chosen_model,
+                model=eff_model,
                 duration_ms=0.0,
                 prompt_sha256=prompt_hash,
-                error="ollama_circuit_open",
+                error=f"{breaker_key}_circuit_open",
                 error_class="circuit_open",
             )
 
@@ -694,22 +742,42 @@ class ModelScheduler:
             user_msg: dict[str, Any] = {"role": "user", "content": user_prompt[:8000]}
             if images:
                 user_msg["images"] = [str(img) for img in images[:4]]
-            payload: dict[str, Any] = {
-                "model": chosen_model,
-                "messages": [
-                    {"role": "system", "content": system_prompt[:3000]},
-                    user_msg,
-                ],
-                "stream": False,
-                "options": {
-                    "num_predict": max(64, min(int(max_tokens), settings.max_output_tokens)),
+            if cloud_mode:
+                endpoint = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
+                req_headers = {
+                    "Authorization": f"Bearer {settings.llm_api_key}",
+                    "Content-Type": "application/json",
+                }
+                payload = {
+                    "model": eff_model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt[:3000]},
+                        user_msg,
+                    ],
+                    "max_tokens": max(64, min(int(max_tokens), max(settings.max_output_tokens, 4096))),
                     "temperature": temperature,
-                },
-            }
-            if json_mode:
-                payload["format"] = "json"
-            if keep_alive is not None:
-                payload["keep_alive"] = keep_alive
+                }
+                if json_mode:
+                    payload["response_format"] = {"type": "json_object"}
+            else:
+                endpoint = f"{self.ollama_base_url}/api/chat"
+                req_headers = {"Content-Type": "application/json"}
+                payload = {
+                    "model": eff_model,
+                    "messages": [
+                        {"role": "system", "content": system_prompt[:3000]},
+                        user_msg,
+                    ],
+                    "stream": False,
+                    "options": {
+                        "num_predict": max(64, min(int(max_tokens), settings.max_output_tokens)),
+                        "temperature": temperature,
+                    },
+                }
+                if json_mode:
+                    payload["format"] = "json"
+                if keep_alive is not None:
+                    payload["keep_alive"] = keep_alive
 
             for attempt in range(1, bounded_retries + 2):
                 attempts_used = attempt
@@ -718,7 +786,7 @@ class ModelScheduler:
                         success=False,
                         content="",
                         source="unavailable",
-                        model=chosen_model,
+                        model=eff_model,
                         duration_ms=round((time.monotonic() - t0) * 1000.0, 2),
                         prompt_sha256=prompt_hash,
                         error="cancelled",
@@ -726,19 +794,27 @@ class ModelScheduler:
                         attempts=attempts_used,
                     )
                 try:
-                    resp = httpx.post(
-                        f"{self.ollama_base_url}/api/chat",
-                        json=payload,
-                        timeout=eff_timeout,
-                    )
+                    post_kwargs: dict[str, Any] = {"json": payload, "timeout": eff_timeout}
+                    if cloud_mode:
+                        post_kwargs["headers"] = req_headers
+                    resp = httpx.post(endpoint, **post_kwargs)
                     dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
                     if resp.status_code == 200:
                         body = resp.json()
-                        text = (body.get("message") or {}).get("content", "").strip()
-                        p_tok = int(body.get("prompt_eval_count") or 0)
-                        c_tok = int(body.get("eval_count") or 0)
+                        if cloud_mode:
+                            choices = body.get("choices") or [{}]
+                            text = str(((choices[0] or {}).get("message") or {}).get("content") or "").strip()
+                            usage = body.get("usage") or {}
+                            p_tok = int(usage.get("prompt_tokens") or 0)
+                            c_tok = int(usage.get("completion_tokens") or 0)
+                            src_label = "cloud_openai_compatible"
+                        else:
+                            text = (body.get("message") or {}).get("content", "").strip()
+                            p_tok = int(body.get("prompt_eval_count") or 0)
+                            c_tok = int(body.get("eval_count") or 0)
+                            src_label = "ollama"
                         cost = self._compute_cost_usd(p_tok, c_tok)
-                        self._breaker.record_success("ollama")
+                        self._breaker.record_success(breaker_key)
                         with self._lock:
                             self._ollama_successes += 1
                             self._latency_sum_ms += dur_ms
@@ -755,8 +831,8 @@ class ModelScheduler:
                         res = InferenceResult(
                             success=True,
                             content=text,
-                            source="ollama",
-                            model=chosen_model,
+                            source=src_label,
+                            model=eff_model,
                             duration_ms=dur_ms,
                             prompt_sha256=prompt_hash,
                             prompt_tokens=max(0, p_tok),
@@ -791,7 +867,7 @@ class ModelScheduler:
                     time.sleep(min(1.0, 0.2 * attempt))
 
             dur_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            self._breaker.record_failure("ollama", error=last_err)
+            self._breaker.record_failure(breaker_key, error=last_err)
             with self._lock:
                 self._ollama_failures += 1
                 self._record_error_class(last_err_class)

@@ -393,8 +393,8 @@ class SpecialistRuntime:
         sys_prompt = (
             f"Role: {profile.role}. {profile.instructions}\n"
             f"Allowed tools: {sorted(profile.allowed_tools)}.\n"
-            "If writing code for an API/service, put complete runnable code (no placeholders) in generated_files "
-            "using the exact filename requested in the objective.\n"
+            "If writing code for an API/service, put complete runnable code (no placeholders) ONLY in generated_files "
+            "using the exact filename requested in the objective, and do NOT duplicate file contents in selected_tools.\n"
             f"{schema_hint}"
         )
         usr_prompt = (
