@@ -28,6 +28,13 @@ from app.orchestration.task_planner import (
     TaskPlanner,
     task_planner,
 )
+from app.orchestration.state import (
+    AsyncStepRunner,
+    SyncDirectResponder,
+    SyncStepRunner,
+    TaskState,
+    VALID_TRANSITIONS,
+)
 from app.orchestration.tool_registry import ToolRegistry, tool_registry
 from app.routing.intent_engine import (
     IntentCategory,
@@ -43,35 +50,6 @@ from app.services.dispatcher import Dispatcher, dispatcher as default_dispatcher
 from app.storage.database import Database, db as default_db
 from app.supervisor.context import RequestContext
 from app.workspace import WORKSPACE
-
-
-class TaskState(str, Enum):
-    PENDING = "PENDING"
-    PLANNING = "PLANNING"
-    READY = "READY"
-    RUNNING = "RUNNING"
-    WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
-    VERIFYING = "VERIFYING"
-    COMPLETED = "COMPLETED"
-    FAILED = "FAILED"
-    CANCELLED = "CANCELLED"
-
-
-VALID_TRANSITIONS: dict[TaskState, set[TaskState]] = {
-    TaskState.PENDING: {TaskState.PLANNING, TaskState.CANCELLED, TaskState.FAILED},
-    TaskState.PLANNING: {TaskState.READY, TaskState.WAITING_FOR_APPROVAL, TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED},
-    TaskState.READY: {TaskState.RUNNING, TaskState.WAITING_FOR_APPROVAL, TaskState.CANCELLED, TaskState.FAILED},
-    TaskState.WAITING_FOR_APPROVAL: {TaskState.READY, TaskState.RUNNING, TaskState.CANCELLED, TaskState.FAILED},
-    TaskState.RUNNING: {TaskState.VERIFYING, TaskState.FAILED, TaskState.CANCELLED},
-    TaskState.VERIFYING: {TaskState.COMPLETED, TaskState.FAILED, TaskState.CANCELLED},
-    TaskState.COMPLETED: set(),
-    TaskState.FAILED: set(),
-    TaskState.CANCELLED: set(),
-}
-
-SyncStepRunner = Callable[[PlanStep, dict[str, Any]], dict[str, Any]]
-AsyncStepRunner = Callable[[PlanStep, dict[str, Any]], Awaitable[dict[str, Any]]]
-SyncDirectResponder = Callable[[str, list[dict[str, Any]]], str]
 
 
 class Orchestrator:
