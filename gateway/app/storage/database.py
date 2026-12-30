@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from app.config import settings
+from app.core.logger import logger
 
 SCHEMA_VERSION = 10
 
@@ -600,8 +601,8 @@ class Database:
     def __del__(self) -> None:
         try:
             self.close_connections()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Database __del__ close_connections ignored: {exc}")
 
     @staticmethod
     def _begin_with_retry(conn: sqlite3.Connection, *, immediate: bool) -> None:

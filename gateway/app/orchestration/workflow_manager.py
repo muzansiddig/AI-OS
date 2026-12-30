@@ -24,6 +24,8 @@ from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field
 
+from app.core.logger import logger
+
 from app.artifacts.manager import ArtifactManager, artifacts as default_artifacts
 from app.config import settings
 from app.connectors.email_connector import (
@@ -326,8 +328,8 @@ class WorkflowAppManager:
                 trace_id=trace_id,
                 step_id=step_id,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to emit workflow event: {exc}")
 
     def _record_span(
         self,
@@ -363,8 +365,8 @@ class WorkflowAppManager:
                 error=error,
                 attributes=clean_attrs,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to record metrics span: {exc}")
         try:
             self._db.record_execution_span(
                 span_id=span_id,
@@ -383,8 +385,8 @@ class WorkflowAppManager:
                 started_at=started_at,
                 ended_at=ended_at,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to persist execution span: {exc}")
 
     # --- Public Preview, Run, Approval, and Timeline APIs ---
 

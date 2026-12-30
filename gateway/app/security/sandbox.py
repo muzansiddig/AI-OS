@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.config import settings
+from app.core.logger import logger
 from app.memory.sanitizer import sanitize_memory_text
 from app.security.sandbox_runner import (
     DockerSandboxRunner,
@@ -170,8 +171,8 @@ def _close_windows_job(hjob: int | None) -> None:
         try:
             import ctypes
             ctypes.windll.kernel32.CloseHandle(hjob)  # type: ignore[attr-defined]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to close Windows Job Object handle: {exc}")
 
 
 class CommandPolicyError(PermissionError):
@@ -206,8 +207,8 @@ class ProcessTracker:
                 if p.poll() is None:
                     p.kill()
                     killed += 1
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"Failed to terminate tracked process {getattr(p, 'pid', '?')}: {exc}")
         return killed
 
 

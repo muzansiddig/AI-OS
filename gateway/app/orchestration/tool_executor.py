@@ -23,6 +23,8 @@ import math
 import re
 import shutil
 import sqlite3
+
+from app.core.logger import logger
 import statistics
 import threading
 import time
@@ -318,8 +320,8 @@ class LocalToolExecutor:
                 trace_id=trace_id,
                 step_id=step_id,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to emit tool execution event: {exc}")
 
     def _is_task_cancelled(self, task_id: str | None) -> bool:
         if not task_id:

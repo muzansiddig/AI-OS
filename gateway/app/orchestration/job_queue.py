@@ -16,6 +16,7 @@ import uuid
 from enum import Enum
 from typing import Any, Callable, Iterable
 
+from app.core.logger import logger
 from app.memory.session import OwnershipError
 from app.observability.event_bus import ExecutionEventBus, execution_event_bus
 from app.observability.metrics import metrics
@@ -114,8 +115,8 @@ class JobQueueManager:
                 payload=payload or {},
                 stream_type="job",
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to emit job event: {exc}")
 
     @staticmethod
     def can_transition(current: JobState, target: JobState) -> bool:
@@ -700,8 +701,8 @@ class JobQueueManager:
                     processed = self.process_one(self._executor)
                     if processed is not None:
                         continue
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(f"JobQueue worker loop iteration failed: {exc}")
             self._stop_event.wait(self.poll_interval_seconds)
 
     def stats(self) -> dict[str, int]:

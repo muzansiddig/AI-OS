@@ -273,8 +273,8 @@ class Dispatcher:
                     error=err_cls,
                     attributes=span_attrs,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"Failed to record dispatcher metrics span: {exc}")
             try:
                 self._db.record_execution_span(
                     span_id=span_id,
@@ -293,8 +293,8 @@ class Dispatcher:
                     started_at=started_at,
                     ended_at=ended_at,
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug(f"Failed to persist dispatcher execution span: {exc}")
 
             self._registry.update_health(
                 selected,

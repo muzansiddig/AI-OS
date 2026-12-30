@@ -151,8 +151,8 @@ class Orchestrator:
                 error=error,
                 attributes=attributes,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to record orchestrator metrics span: {exc}")
         try:
             self._db.record_execution_span(
                 span_id=span_id,
@@ -171,8 +171,8 @@ class Orchestrator:
                 started_at=started_at,
                 ended_at=ended_at,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to persist orchestrator execution span: {exc}")
 
     def _safe_emit_event(
         self,
@@ -202,8 +202,8 @@ class Orchestrator:
                 trace_id=trace_id,
                 step_id=step_id,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to emit orchestrator event: {exc}")
 
     def _safe_finish_run(
         self,
@@ -229,8 +229,8 @@ class Orchestrator:
                 error=error,
                 ended_at=ended_at,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(f"Failed to finish orchestrator run record: {exc}")
         span_status = "ok" if final_state in {TaskState.COMPLETED, TaskState.WAITING_FOR_APPROVAL} else "error"
         self._safe_record_span(
             name="orchestrator.run",
@@ -435,8 +435,8 @@ class Orchestrator:
                         "UPDATE desktop_permissions SET status = 'revoked', revoked_at = ? WHERE session_id = ? AND status IN ('pending', 'granted')",
                         (now_ts, dsid),
                     )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning(f"Failed to cancel desktop session during task_cancel: {exc}")
         self._db.cancel_active_runs_for_task(task_id, error="Cancelled by user.")
         self._db.record_audit("task_cancel", "cancelled", owner_id=owner_id, resource=task_id)
         return self.get_task(owner_id, task_id) or task
