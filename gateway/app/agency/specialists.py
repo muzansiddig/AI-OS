@@ -267,7 +267,7 @@ class SpecialistRuntime:
 
             # CAUSAL LINK 1: Execute tools dynamically selected by the model (strictly filtered by policy/allowlist)
             llm_selected_tool_count = 0
-            llm_written_files: list[str] = []
+            selected_written_files: list[str] = []
             if parsed_decision is not None and parsed_decision.selected_tools:
                 for selection in parsed_decision.selected_tools:
                     # Scope relative workspace paths safely inside ctx.workspace_subdir if needed
@@ -278,10 +278,16 @@ class SpecialistRuntime:
                             args["path"] = f"{ctx.workspace_subdir}/{raw_p}"
                     out = invoke_tool(selection.tool, args)
                     llm_selected_tool_count += 1
-                    if selection.tool == "workspace_write_file" and out.success and "path" in args:
-                        llm_written_files.append(str(args["path"]))
+                    if (
+                        selection.tool == "workspace_write_file"
+                        and out.success
+                        and "path" in args
+                        and profile.agent_id in {"backend_developer_agent", "frontend_developer_agent"}
+                    ):
+                        selected_written_files.append(str(args["path"]))
 
             # CAUSAL LINK 1b: Persist LLM-generated project files inside ctx.workspace_subdir (enables arbitrary non-TaskFlow projects!)
+            llm_written_files: list[str] = []
             if (
                 parsed_decision is not None
                 and parsed_decision.generated_files
@@ -294,8 +300,11 @@ class SpecialistRuntime:
                         "workspace_write_file",
                         {"path": scoped_p, "content": gf.content, "media_type": gf.media_type},
                     )
-                    if out.success and scoped_p not in llm_written_files:
+                    if out.success:
                         llm_written_files.append(scoped_p)
+            combined_llm_files = list(dict.fromkeys([*llm_written_files, *selected_written_files]))
+            if combined_llm_files:
+                ctx.inputs["llm_generated_files"] = combined_llm_files
                 if llm_written_files:
                     ctx.inputs["llm_generated_files"] = list(llm_written_files)
 
@@ -1500,8 +1509,8 @@ async function loginUser(username, password) {{
             )
 
         run_objective = str(ctx.inputs.get("run_objective") or ctx.objective)
-        if not template_covers(run_objective):
-            ws_dir = self.tools.workspace_root / ctx.workspace_subdir
+        ws_dir = self.tools.workspace_root / ctx.workspace_subdir
+        if not (ws_dir / "app" / "task_app.py").is_file() and not template_covers(run_objective):
             custom_py = sorted(p.relative_to(ws_dir).as_posix() for p in ws_dir.rglob("*.py")) if ws_dir.is_dir() else []
             if custom_py:
                 run_out = call(

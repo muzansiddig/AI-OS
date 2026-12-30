@@ -87,6 +87,7 @@ from app.services.dispatcher import dispatcher
 from app.services.registry import service_registry
 from app.services.self_improvement import self_improvement_engine
 from app.skills.registry import SkillValidationError, skill_registry
+from app.skills.evolution import skill_evolution
 from app.storage.database import db
 from app.workspace import WORKSPACE
 
@@ -645,6 +646,30 @@ def reload_skills(principal: Principal = Depends(require_principal("approvals"))
         details=summary,
     )
     return summary
+
+
+@app.get("/skills/{skill_name}/versions")
+def list_skill_versions(
+    skill_name: str,
+    _principal: Principal = Depends(require_principal("services")),
+):
+    return {"skill_name": skill_name, "versions": skill_evolution.list_versions(skill_name)}
+
+
+@app.post("/skills/{skill_name}/rollback")
+def rollback_skill_version(
+    skill_name: str,
+    target_version: str,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    try:
+        return skill_evolution.rollback_version(
+            skill_name=skill_name,
+            target_version=target_version,
+            principal_id=principal.owner_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @app.get("/metrics")
