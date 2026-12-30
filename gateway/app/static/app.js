@@ -36,10 +36,44 @@ function hideNotice() {
 
 function requireConnected(actionLabel = "perform this action") {
   if (state.connected) return true;
-  showNotice(`Connect with your API key above to ${actionLabel}.`, "warn", { autoHideMs: 5000 });
+  showNotice(
+    state.lang === "ar"
+      ? `أدخل مفتاح API في الإعدادات ثم اضغط اتصال لكي تتمكن من ${actionLabel}.`
+      : `Connect with your API key in Settings to ${actionLabel}.`,
+    "warn",
+    { autoHideMs: 5000 }
+  );
+  if (typeof switchView === "function") switchView("settings");
   const keyInput = el("apiKeyInput");
   if (keyInput) keyInput.focus();
   return false;
+}
+
+function formatFriendlyError(actionLabel, err) {
+  const raw = String((err && err.message) || err || "");
+  const low = raw.toLowerCase();
+  const isAr = state.lang !== "en";
+  if (low.includes("401") || low.includes("unauthorized") || low.includes("api key")) {
+    return isAr
+      ? `تعذر ${actionLabel}: مفتاح API غير صحيح أو منتهي. الحل: افتح الإعدادات وأعد إدخال المفتاح الصحيح.`
+      : `Could not ${actionLabel}: invalid or expired API key. Fix: open Settings and re-enter a valid key.`;
+  }
+  if (low.includes("429") || low.includes("rate limit")) {
+    return isAr
+      ? `تم إيقاف ${actionLabel} مؤقتاً بسبب كثرة الطلبات. الحل: انتظر بضع ثوانٍ ثم أعد المحاولة.`
+      : `${actionLabel} was rate-limited. Fix: wait a few seconds and try again.`;
+  }
+  if (low.includes("timeout") || low.includes("timed out")) {
+    return isAr
+      ? `انتهت المهلة أثناء ${actionLabel}. الحل: فعّل خيار «تنفيذ في الخلفية» أو قسّم الطلب إلى خطوات أصغر.`
+      : `${actionLabel} timed out. Fix: enable "Run in background" or split the task into smaller steps.`;
+  }
+  if (low.includes("503") || low.includes("offline") || low.includes("failed to fetch") || low.includes("network")) {
+    return isAr
+      ? `تعذر الاتصال بالخادم أثناء ${actionLabel}. الحل: تأكد من تشغيل البوابة والنموذج المحلي أو السحابي ثم أعد المحاولة.`
+      : `Could not reach the server during ${actionLabel}. Fix: verify Gateway and your LLM backend are running.`;
+  }
+  return isAr ? `حدث خطأ أثناء ${actionLabel}: ${raw}` : `${actionLabel} failed: ${raw}`;
 }
 
 function safeRun(actionLabel, fn, { requireAuth = true } = {}) {
@@ -48,7 +82,7 @@ function safeRun(actionLabel, fn, { requireAuth = true } = {}) {
     try {
       return await fn(...args);
     } catch (err) {
-      showNotice(`${actionLabel} failed: ${err.message || err}`, "error", { autoHideMs: 7000 });
+      showNotice(formatFriendlyError(actionLabel, err), "error", { autoHideMs: 8000 });
     }
   };
 }
@@ -379,37 +413,55 @@ async function loadTasks() {
   const data = await apiFetch(`/tasks${qs}`);
   const container = el("taskList");
   container.innerHTML = "";
+  const isAr = state.lang !== "en";
   if (!data.tasks.length) {
-    container.innerHTML = '<div class="muted-note">No tasks recorded yet.</div>';
+    container.innerHTML = `<div class="muted-note">${isAr ? "لا توجد مهام مسجلة بعد." : "No tasks recorded yet."}</div>`;
     return;
+  }
+  const latest = data.tasks[0];
+  if (latest && typeof setExecutionStep === "function") {
+    const st = String(latest.state || "").toUpperCase();
+    if (st === "PLANNING" || st === "PENDING") setExecutionStep("plan");
+    else if (st === "RUNNING" || st === "READY") setExecutionStep("write");
+    else if (st === "WAITING_FOR_APPROVAL") setExecutionStep("review");
+    else if (st === "COMPLETED") setExecutionStep("done");
   }
   data.tasks.slice(0, 15).forEach((t) => {
     const card = document.createElement("div");
-    card.className = "task-card";
+    const waiting = t.state === "WAITING_FOR_APPROVAL";
+    card.className = waiting ? "task-card approval-card" : "task-card";
+    const explainLine = waiting
+      ? `<div class="approval-explain">${
+          isAr
+            ? `طلب موافقة: سينفّذ النظام عملية (${escapeHtml(t.intent)}) بمستوى مخاطرة (${escapeHtml(t.risk_level)}). راجع الطلب قبل الموافقة.`
+            : `Approval required: the system will execute (${escapeHtml(t.intent)}) with risk level (${escapeHtml(t.risk_level)}). Review before approving.`
+        }</div>`
+      : "";
     card.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
         <strong>${escapeHtml(t.intent)}</strong>
         <span class="badge badge-${escapeHtml(t.state)}">${escapeHtml(t.state)}</span>
       </div>
-      <div>${escapeHtml(t.prompt.slice(0, 120))}</div>
-      <div class="muted-note">Risk: ${escapeHtml(t.risk_level)} | ID: ${escapeHtml(t.task_id)}</div>
+      <div>${escapeHtml(t.prompt.slice(0, 140))}</div>
+      ${explainLine}
+      <div class="muted-note">${isAr ? "المخاطرة" : "Risk"}: ${escapeHtml(t.risk_level)} | ID: ${escapeHtml(t.task_id)}</div>
     `;
     const actions = document.createElement("div");
     actions.className = "task-actions";
-    if (t.state === "WAITING_FOR_APPROVAL") {
+    if (waiting) {
       const approveBtn = document.createElement("button");
       approveBtn.className = "btn btn-sm btn-success";
-      approveBtn.textContent = "Approve";
+      approveBtn.textContent = isAr ? "موافقة" : "Approve";
       approveBtn.onclick = () => decideApproval(t.task_id, "approve");
       const rejectBtn = document.createElement("button");
       rejectBtn.className = "btn btn-sm btn-danger";
-      rejectBtn.textContent = "Reject";
+      rejectBtn.textContent = isAr ? "رفض" : "Reject";
       rejectBtn.onclick = () => decideApproval(t.task_id, "reject");
       actions.append(approveBtn, rejectBtn);
     } else if (["PENDING", "PLANNING", "READY", "RUNNING"].includes(t.state)) {
       const cancelBtn = document.createElement("button");
       cancelBtn.className = "btn btn-sm btn-danger";
-      cancelBtn.textContent = "Cancel";
+      cancelBtn.textContent = isAr ? "إلغاء" : "Cancel";
       cancelBtn.onclick = () => cancelTask(t.task_id);
       actions.append(cancelBtn);
     }
@@ -957,7 +1009,201 @@ if (el("clearMemoryBtn")) {
     })
   );
 }
-if (el("chatForm")) el("chatForm").addEventListener("submit", sendPrompt);
+if (el("chatForm")) {
+  el("chatForm").addEventListener("submit", async (ev) => {
+    setExecutionStep("plan");
+    await sendPrompt(ev);
+    if (state.connected) setExecutionStep("done");
+  });
+}
+
+// --- Stage 1 UI Navigation, Theme, RTL/LTR Language, Examples, Stepper, & Advanced Mode ---
+state.lang = localStorage.getItem("ai_os_lang") || "ar";
+state.theme = localStorage.getItem("ai_os_theme") || "light";
+
+const I18N = {
+  ar: {
+    nav_home: "الرئيسية",
+    nav_projects: "مشاريعي",
+    nav_files: "الملفات",
+    nav_settings: "الإعدادات",
+    active_session_label: "المحادثة الحالية",
+    new_chat: "+ محادثة جديدة",
+    hero_title: "ماذا تريد أن تنجز؟",
+    hero_subtitle: "اكتب طلبك بلغة عادية، وسيتولى النظام التخطيط والتنفيذ والتحقق قبل تسليم النتيجة.",
+    opt_memory: "تذكّر تفضيلاتي",
+    opt_async: "تنفيذ في الخلفية",
+    btn_start: "ابدأ التنفيذ",
+    step_plan: "نخطط",
+    step_write: "نكتب",
+    step_test: "نختبر",
+    step_review: "نراجع",
+    step_done: "جاهز",
+    tasks_approvals_title: "المهام وطلبات الموافقة",
+    btn_refresh: "تحديث",
+    connect_hint_tasks: "اتصل بمفتاح API من الإعدادات لعرض المهام والموافقات.",
+    feed_title: "سجل المحادثة والنتائج",
+    empty_feed: "اكتب طلبك في الصندوق أعلاه للبدء. إذا لم تكن متصلاً بعد، أدخل مفتاح API في قسم الإعدادات.",
+    sessions_title: "المحادثات السابقة",
+    artifacts_title: "المخرجات والملفات الناتجة",
+    agency_title: "تنفيذ مشروع متكامل",
+    files_title: "ملفات مساحة العمل",
+    memory_title: "الذاكرة المحفوظة",
+    auth_title: "الاتصال والمصادقة",
+    desktop_title: "التحكم الآمن بالحاسوب",
+    adv_title: "الوضع المتقدم",
+    adv_subtitle: "يعرض المهام المتعثرة، المقاييس، السجلات، القرارات، والوكلاء للمطورين.",
+  },
+  en: {
+    nav_home: "Home",
+    nav_projects: "Projects",
+    nav_files: "Files",
+    nav_settings: "Settings",
+    active_session_label: "Active Conversation",
+    new_chat: "+ New Chat",
+    hero_title: "What would you like to get done?",
+    hero_subtitle: "Describe your task in plain language. AI-OS plans, executes, tests, and verifies before delivering.",
+    opt_memory: "Remember preferences",
+    opt_async: "Run in background",
+    btn_start: "Start Task",
+    step_plan: "Plan",
+    step_write: "Write",
+    step_test: "Test",
+    step_review: "Review",
+    step_done: "Ready",
+    tasks_approvals_title: "Tasks & Approvals",
+    btn_refresh: "Refresh",
+    connect_hint_tasks: "Connect with your API key in Settings to view tasks and approvals.",
+    feed_title: "Conversation & Results",
+    empty_feed: "Type your request above to begin. If not connected yet, enter your API key in Settings.",
+    sessions_title: "Recent Conversations",
+    artifacts_title: "Generated Files & Outputs",
+    agency_title: "Multi-Step Project",
+    files_title: "Workspace Files",
+    memory_title: "Saved Memory",
+    auth_title: "Connection & Authentication",
+    desktop_title: "Safe Computer Control",
+    adv_title: "Advanced Mode",
+    adv_subtitle: "Shows failed jobs, metrics, audit logs, routing decisions, and agents for developers.",
+  },
+};
+
+function switchView(viewName) {
+  document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
+    const active = btn.dataset.view === viewName;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  document.querySelectorAll(".view-panel").forEach((panel) => {
+    panel.classList.toggle("active", panel.id === `view-${viewName}`);
+  });
+  const sb = el("appSidebar");
+  if (sb) sb.classList.remove("open");
+  const mm = el("mobileMenuBtn");
+  if (mm) mm.setAttribute("aria-expanded", "false");
+}
+
+function applyLang(lang) {
+  const chosen = lang === "en" ? "en" : "ar";
+  state.lang = chosen;
+  localStorage.setItem("ai_os_lang", chosen);
+  document.documentElement.lang = chosen;
+  document.documentElement.dir = chosen === "ar" ? "rtl" : "ltr";
+  const dict = I18N[chosen];
+  document.querySelectorAll("[data-i18n]").forEach((node) => {
+    const key = node.getAttribute("data-i18n");
+    if (key && dict[key]) node.textContent = dict[key];
+  });
+  if (el("langToggleBtn")) {
+    el("langToggleBtn").textContent = chosen === "ar" ? "English" : "العربية";
+  }
+}
+
+function applyTheme(theme) {
+  const chosen = theme === "dark" ? "dark" : "light";
+  state.theme = chosen;
+  localStorage.setItem("ai_os_theme", chosen);
+  document.documentElement.setAttribute("data-theme", chosen);
+  if (el("themeToggleBtn")) {
+    el("themeToggleBtn").textContent =
+      state.lang === "ar"
+        ? chosen === "dark"
+          ? "فاتح"
+          : "داكن"
+        : chosen === "dark"
+          ? "Light"
+          : "Dark";
+  }
+}
+
+function setExecutionStep(activeStep) {
+  const order = ["plan", "write", "test", "review", "done"];
+  const idx = order.indexOf(activeStep);
+  document.querySelectorAll("#executionStepper .step-item").forEach((item) => {
+    const stepIdx = order.indexOf(item.dataset.step || "");
+    item.classList.remove("active", "done");
+    if (idx >= 0 && stepIdx >= 0) {
+      if (stepIdx < idx || (activeStep === "done" && stepIdx === idx)) {
+        item.classList.add("done");
+      } else if (stepIdx === idx) {
+        item.classList.add("active");
+      }
+    }
+  });
+}
+
+document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
+  btn.addEventListener("click", () => switchView(btn.dataset.view || "home"));
+});
+
+if (el("mobileMenuBtn")) {
+  el("mobileMenuBtn").addEventListener("click", () => {
+    const sb = el("appSidebar");
+    if (!sb) return;
+    const isOpen = sb.classList.toggle("open");
+    el("mobileMenuBtn").setAttribute("aria-expanded", isOpen ? "true" : "false");
+  });
+}
+
+if (el("langToggleBtn")) {
+  el("langToggleBtn").addEventListener("click", () => {
+    applyLang(state.lang === "ar" ? "en" : "ar");
+    applyTheme(state.theme);
+  });
+}
+
+if (el("themeToggleBtn")) {
+  el("themeToggleBtn").addEventListener("click", () => {
+    applyTheme(state.theme === "light" ? "dark" : "light");
+  });
+}
+
+if (el("advancedModeToggle") && el("advancedPanel")) {
+  el("advancedModeToggle").addEventListener("click", () => {
+    const isHidden = el("advancedPanel").classList.toggle("hidden");
+    el("advancedModeToggle").setAttribute("aria-expanded", isHidden ? "false" : "true");
+    el("advancedModeToggle").textContent =
+      state.lang === "ar"
+        ? isHidden
+          ? "إظهار الوضع المتقدم"
+          : "إخفاء الوضع المتقدم"
+        : isHidden
+          ? "Show Advanced Mode"
+          : "Hide Advanced Mode";
+  });
+}
+
+document.querySelectorAll("#examplePromptBtns .example-chip").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    const p = el("promptInput");
+    if (!p) return;
+    p.value = chip.getAttribute("data-prompt") || chip.textContent.trim();
+    p.focus();
+  });
+});
+
+applyLang(state.lang);
+applyTheme(state.theme);
 
 loadPublicReadiness();
 if (state.apiKey) {
