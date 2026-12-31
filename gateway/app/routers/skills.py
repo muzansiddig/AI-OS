@@ -20,8 +20,16 @@ def list_skills(
 ):
     return {
         "skills": skill_registry.list_skills(active_only=active_only),
+        "evolved_skills": skill_evolution.list_all_skills(),
         "load_errors": skill_registry.load_errors(),
     }
+
+
+@router.get("/skills/evolution")
+def list_evolved_skills(
+    _principal: Principal = Depends(require_principal("services")),
+):
+    return {"skills": skill_evolution.list_all_skills()}
 
 
 @router.get("/skills/{skill_name}")
@@ -91,6 +99,36 @@ def rollback_skill_version(
         return skill_evolution.rollback_version(
             skill_name=skill_name,
             target_version=target_version,
+            principal_id=principal.owner_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/skills/{skill_name}/approve")
+def approve_skill_version(
+    skill_name: str,
+    version: str,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    try:
+        return skill_evolution.approve_version(
+            skill_name=skill_name,
+            version=version,
+            principal_id=principal.owner_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/skills/{skill_name}/deactivate")
+def deactivate_evolved_skill(
+    skill_name: str,
+    principal: Principal = Depends(require_principal("approvals")),
+):
+    try:
+        return skill_evolution.deactivate_skill(
+            skill_name=skill_name,
             principal_id=principal.owner_id,
         )
     except KeyError as exc:

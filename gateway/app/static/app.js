@@ -232,6 +232,7 @@ async function connect() {
       loadSessions(),
       loadAgents(),
       loadAgency(),
+      loadSkills(),
       loadTasks(),
       loadJobs(),
       loadArtifacts(),
@@ -391,7 +392,7 @@ async function launchAgencyRun() {
   if (!objective) return;
   el("runAgencyBtn").disabled = true;
   try {
-    await apiFetch("/agency/run", {
+    const run = await apiFetch("/agency/run", {
       method: "POST",
       body: JSON.stringify({
         objective,
@@ -400,11 +401,98 @@ async function launchAgencyRun() {
       }),
     });
     el("agencyObjectiveInput").value = "";
-    await Promise.all([loadAgency(), loadArtifacts(), loadWorkspace(""), loadMetricsAndLogs()]);
+    await Promise.all([loadAgency(), loadSkills(), loadArtifacts(), loadWorkspace(""), loadMetricsAndLogs()]);
+    if (run && run.proposed_skill) {
+      const isAr = state.lang !== "en";
+      showNotice(
+        isAr
+          ? `تم استخراج مهارة Hermes جديدة (${run.proposed_skill.skill_name}@${run.proposed_skill.version}) بانتظار اعتمادك.`
+          : `New Hermes skill proposed (${run.proposed_skill.skill_name}@${run.proposed_skill.version}) awaiting approval.`,
+        "info",
+        { autoHideMs: 8000 }
+      );
+    }
   } catch (err) {
     showNotice(`Agency run failed: ${err.message}`, "error", { autoHideMs: 7000 });
   } finally {
     el("runAgencyBtn").disabled = false;
+  }
+}
+
+async function loadSkills() {
+  const listEl = el("skillsEvolutionList");
+  if (!listEl) return;
+  const isAr = state.lang !== "en";
+  try {
+    const data = await apiFetch("/skills/evolution");
+    const items = data.skills || [];
+    listEl.innerHTML = "";
+    if (!items.length) {
+      listEl.innerHTML = `<div class="muted-note">${
+        isAr
+          ? "لا توجد مهارات مستخلصة بعد. أكمل مشروعاً ليقترح النظام مهارة قابلة لإعادة الاستخدام."
+          : "No learned skills yet. Complete a project run to propose a reusable skill."
+      }</div>`;
+      return;
+    }
+    items.forEach((sk) => {
+      const card = document.createElement("div");
+      card.className = "task-card";
+      const ver = sk.active_version || sk.latest_version || "1.0.0";
+      const m = sk.metrics || {};
+      const ratePct = Math.round(Number(m.success_rate || 0) * 100);
+      const runs = Number(m.total_runs || 0);
+      const badgeCls = sk.active ? "badge-COMPLETED" : "badge-WAITING_FOR_APPROVAL";
+      const badgeTxt = sk.active
+        ? (isAr ? "مفعّلة" : "Active")
+        : (isAr ? "بانتظار الاعتماد" : "Pending Approval");
+      card.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <strong>${escapeHtml(sk.skill_name)} <span class="muted-note">v${escapeHtml(ver)}</span></strong>
+          <span class="badge ${badgeCls}">${escapeHtml(badgeTxt)}</span>
+        </div>
+        <div class="muted-note">
+          ${isAr ? "النجاح" : "Success"}: ${ratePct}% (${runs} ${isAr ? "تشغيل" : "runs"}) | ${isAr ? "المصدر" : "Origin"}: ${escapeHtml(sk.origin || "generated")}
+        </div>
+      `;
+      const actions = document.createElement("div");
+      actions.className = "task-actions";
+      if (!sk.active) {
+        const approveBtn = document.createElement("button");
+        approveBtn.className = "btn btn-sm btn-success";
+        approveBtn.textContent = isAr ? "اعتماد وتفعيل" : "Approve & Activate";
+        approveBtn.onclick = safeRun("approve skill", async () => {
+          await apiFetch(`/skills/${encodeURIComponent(sk.skill_name)}/approve?version=${encodeURIComponent(sk.latest_version)}`, { method: "POST" });
+          await loadSkills();
+        });
+        actions.appendChild(approveBtn);
+      } else {
+        const disableBtn = document.createElement("button");
+        disableBtn.className = "btn btn-sm btn-danger";
+        disableBtn.textContent = isAr ? "تعطيل" : "Disable";
+        disableBtn.onclick = safeRun("deactivate skill", async () => {
+          await apiFetch(`/skills/${encodeURIComponent(sk.skill_name)}/deactivate`, { method: "POST" });
+          await loadSkills();
+        });
+        actions.appendChild(disableBtn);
+      }
+      const prevVersions = (sk.versions || []).filter((v) => v.version !== ver);
+      if (prevVersions.length) {
+        const rbTarget = prevVersions[0].version;
+        const rbBtn = document.createElement("button");
+        rbBtn.className = "btn btn-sm";
+        rbBtn.textContent = isAr ? `استرجاع v${rbTarget}` : `Rollback v${rbTarget}`;
+        rbBtn.onclick = safeRun("rollback skill", async () => {
+          await apiFetch(`/skills/${encodeURIComponent(sk.skill_name)}/rollback?target_version=${encodeURIComponent(rbTarget)}`, { method: "POST" });
+          await loadSkills();
+        });
+        actions.appendChild(rbBtn);
+      }
+      card.appendChild(actions);
+      listEl.appendChild(card);
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="muted-note">${escapeHtml(err.message)}</div>`;
   }
 }
 
@@ -984,6 +1072,7 @@ if (el("promptInput")) {
 if (el("newSessionBtn")) el("newSessionBtn").addEventListener("click", safeRun("create a session", createSession));
 if (el("refreshAgentsBtn")) el("refreshAgentsBtn").addEventListener("click", safeRun("refresh agents", loadAgents));
 if (el("refreshAgencyBtn")) el("refreshAgencyBtn").addEventListener("click", safeRun("refresh agency runs", loadAgency));
+if (el("refreshSkillsBtn")) el("refreshSkillsBtn").addEventListener("click", safeRun("refresh skills", loadSkills));
 if (el("refreshDecisionsBtn")) el("refreshDecisionsBtn").addEventListener("click", safeRun("refresh decisions", loadDecisions));
 if (el("killSwitchBtn")) el("killSwitchBtn").addEventListener("click", safeRun("toggle kill switch", toggleKillSwitch));
 if (el("refreshDesktopBtn")) el("refreshDesktopBtn").addEventListener("click", safeRun("refresh desktop control", loadDesktopControl));

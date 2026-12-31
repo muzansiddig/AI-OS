@@ -388,6 +388,66 @@ class SkillEvolutionEngine:
             )
         return out
 
+    def approve_version(self, *, skill_name: str, version: str, principal_id: str) -> dict[str, Any]:
+        """Explicitly approve and activate a specific skill version after verification/review."""
+        with self._db.connection() as conn:
+            row = conn.execute(
+                "SELECT id FROM skill_versions WHERE skill_name = ? AND version = ?",
+                (skill_name, version),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Skill '{skill_name}' version '{version}' not found.")
+            conn.execute("UPDATE skill_versions SET active = 0 WHERE skill_name = ?", (skill_name,))
+            conn.execute(
+                "UPDATE skill_versions SET active = 1, eval_passed = 1 WHERE skill_name = ? AND version = ?",
+                (skill_name, version),
+            )
+        self._db.record_audit(
+            "skill_version_approved",
+            "active",
+            owner_id=principal_id,
+            resource=f"{skill_name}@{version}",
+        )
+        return {"skill_name": skill_name, "active_version": version, "active": True, "eval_passed": True}
+
+    def deactivate_skill(self, *, skill_name: str, principal_id: str) -> dict[str, Any]:
+        """Deactivate all versions of an evolved skill."""
+        with self._db.connection() as conn:
+            cur = conn.execute("UPDATE skill_versions SET active = 0 WHERE skill_name = ?", (skill_name,))
+            if cur.rowcount == 0:
+                raise KeyError(f"Skill '{skill_name}' not found.")
+        self._db.record_audit("skill_deactivated", "inactive", owner_id=principal_id, resource=skill_name)
+        return {"skill_name": skill_name, "active": False}
+
+    def list_all_skills(self) -> list[dict[str, Any]]:
+        """Return all evolved/extracted skills with their active or latest version and metrics."""
+        with self._db.connection() as conn:
+            names = [
+                str(r["skill_name"])
+                for r in conn.execute(
+                    "SELECT DISTINCT skill_name FROM skill_versions ORDER BY skill_name ASC"
+                ).fetchall()
+            ]
+        items: list[dict[str, Any]] = []
+        for name in names:
+            versions = self.list_versions(name)
+            if not versions:
+                continue
+            active_ver = next((v for v in versions if v["active"]), versions[0])
+            items.append(
+                {
+                    "skill_name": name,
+                    "active": any(v["active"] for v in versions),
+                    "active_version": active_ver["version"] if active_ver["active"] else None,
+                    "latest_version": versions[0]["version"],
+                    "origin": active_ver["origin"],
+                    "eval_passed": active_ver["eval_passed"],
+                    "metrics": active_ver["metrics"],
+                    "versions": versions,
+                }
+            )
+        return items
+
     def find_relevant_skills(self, objective: str, *, limit: int = 3) -> list[dict[str, Any]]:
         """Retrieve active, approved evolved skills matching the objective keywords."""
         tokens = {t for t in re.findall(r"[a-z0-9\u0600-\u06FF]{3,}", (objective or "").lower())}
